@@ -60,3 +60,80 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           & .\windows\test-key-rotation.ps1
+  package-windows:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22.x'
+          cache: false
+      - name: Build Windows amd64 executables and verify package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p package dist
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o package/pcagent.exe ./cmd/pcagent
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o package/pcctl.exe ./cmd/pcctl
+          python3 - <<'PY'
+          import hashlib, pathlib, struct, zipfile
+          root = pathlib.Path('.')
+          scripts = ['pcagent-common.ps1', 'pcagent-gui.ps1', 'pcagent-gui.cmd',
+                     'rotate-key.ps1', 'rotate-key.cmd', 'make-shortcuts.ps1',
+                     'make-shortcuts.cmd', 'pcagent-settings.txt', 'README.txt',
+                     'pcagent.ico', 'pcagent-key.ico']
+          entries = {name: root / 'windows' / name for name in scripts}
+          entries.update({name: root / 'package' / name for name in ('pcagent.exe', 'pcctl.exe')})
+          entries['LICENSE'] = root / 'LICENSE'
+          for name, path in entries.items():
+              data = path.read_bytes()
+              assert data, name
+              if name.endswith('.exe'):
+                  assert data[:2] == b'MZ', name
+                  offset = struct.unpack_from('<I', data, 0x3c)[0]
+                  assert data[offset:offset+4] == b'PE\0\0', name
+                  assert struct.unpack_from('<H', data, offset+4)[0] == 0x8664, name
+              if name.endswith('.ps1'):
+                  assert data.startswith(b'\xef\xbb\xbf'), name
+              if name.endswith('.cmd'):
+                  data.decode('ascii')
+                  assert b'\n' not in data.replace(b'\r\n', b'') and b'\r' not in data.replace(b'\r\n', b''), name
+          archive = root / 'dist' / 'pcagent.zip'
+          with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as z:
+              for name, path in entries.items():
+                  z.write(path, name)
+          with zipfile.ZipFile(archive) as z:
+              assert set(z.namelist()) == set(entries)
+              assert z.testzip() is None
+              for name, path in entries.items():
+                  assert z.read(name) == path.read_bytes(), name
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          (archive.parent / 'pcagent.zip.sha256').write_text(f'{digest}  pcagent.zip\n', encoding='ascii')
+          print(f'Windows package: {len(entries)} files, {archive.stat().st_size} bytes, SHA256 {digest}')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pcagent-windows-release
+          path: dist/
+  publish-v0-1-1:
+    needs: [package-windows]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release v0.1.1]')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pcagent-windows-release
+          path: dist
+      - name: Publish tested package for exact main commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c pcagent.zip.sha256
+          gh release create v0.1.1 pcagent.zip pcagent.zip.sha256 --repo "$GH_REPO" --target "$GITHUB_SHA" --title "pcagent v0.1.1" --notes "Windows GUI lifecycle and Job Object fixes (#2), isolated key rotation (#3), recent connection display (#4), and independent PowerShell stop process (#5). Windows amd64 executables and scripts built from main at $GITHUB_SHA. No Windows service installation required. Existing installations should preserve their settings, data and keys."
