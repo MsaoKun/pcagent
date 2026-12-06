@@ -14,6 +14,7 @@ $script:Config = Get-PcagentConfig
 $script:KeyInfo = Read-KeyInfo
 $script:LastNewKeyId = ''      # 「鍵を更新」で成功した新しいID（失効確認の対象）
 $script:LastOldKeyId = ''      # 更新前の古いID
+$script:RotationConfig = $null
 $script:RevokeArmed = $false   # 「コピー完了・古い鍵を失効」が有効か
 $script:Worker = $null
 $script:PendingAction = ''
@@ -89,10 +90,10 @@ $btnCopy.Add_Click({
 $form.Controls.Add($btnCopy)
 $script:rowY += 36
 
-# ================================================================ 接続履歴
-Add-SectionLabel '接続履歴'
+# ================================================================ 最近の接続
+Add-SectionLabel '最近の接続（最大5件）'
 $lblConnHint = New-Object System.Windows.Forms.Label
-$lblConnHint.Text = '見覚えのない IP が出たら停止ボタンで止めてください。'
+$lblConnHint.Text = '直近5分の認証済みIP・最終時刻（接続中の保証なし）'
 $lblConnHint.AutoSize = $true
 $lblConnHint.MaximumSize = New-Object System.Drawing.Size(500, 0)
 $lblConnHint.ForeColor = [System.Drawing.Color]::DimGray
@@ -104,7 +105,7 @@ $txtConnections = New-Object System.Windows.Forms.TextBox
 $txtConnections.Multiline = $true
 $txtConnections.ReadOnly = $true
 $txtConnections.ScrollBars = 'Vertical'
-$txtConnections.WordWrap = $false
+$txtConnections.WordWrap = $true
 $txtConnections.BackColor = [System.Drawing.Color]::White
 $txtConnections.Font = New-Object System.Drawing.Font('Consolas', 9)
 $txtConnections.Location = New-Object System.Drawing.Point(24, $script:rowY)
@@ -164,6 +165,7 @@ $btnRotate.Add_Click({
         if ($r.Ok) {
             $script:LastNewKeyId = $r.NewCredentialId
             $script:LastOldKeyId = $r.OldCredentialId
+            $script:RotationConfig = $r.RotationConfig
             $script:RevokeArmed = $true
             $btnRevoke.Enabled = $true
             $script:KeyInfo = Read-KeyInfo
@@ -205,11 +207,16 @@ $btnRevoke.Add_Click({
             Set-Status '失効対象の鍵IDが登録されていません'
             return
         }
+        $cfg = Get-PcagentConfig
+        if ($newId -eq $oldId -or -not (Test-PcagentRotationTarget -Config $cfg -RotationConfig $script:RotationConfig)) {
+            Set-Status '登録時の設定または鍵 ID が一致しないため失効しません'
+            return
+        }
         $verified = $false
-        $chk = Test-PcagentDriveKey -ExpectedKeyId $newId
+        $chk = Test-PcagentDriveKey -ExpectedKeyId $newId -Config $cfg
         if ($chk.Verified) {
             $verified = $true
-        } elseif ($chk.Message -match '見つかりません|ありません') {
+        } elseif ($chk.Missing) {
             # Drive に到達できない場合は確認ダイアログ
             $ans = [System.Windows.Forms.MessageBox]::Show(
                 "Drive の鍵フォルダを確認できませんでした。`r`nDrive にコピーしましたか？",
@@ -223,20 +230,20 @@ $btnRevoke.Add_Click({
             Set-Status '失効をキャンセルしました（古い鍵は残っています）'
             return
         }
-        $pcagent = Get-ExePath 'pcagent.exe'
-        $r = Invoke-Captured -FilePath $pcagent -ArgumentList @('admin', 'revoke', $oldId)
-        if ($r.ExitCode -ne 0) {
-            Set-Status "古い鍵の失効に失敗しました: $($r.Error)$($r.Output)"
+        $r = Revoke-PcagentOldKey -OldKeyId $oldId -NewKeyId $newId -Config $cfg -RotationConfig $script:RotationConfig
+        if (-not $r.Ok) {
+            Set-Status "古い鍵の失効に失敗しました: $($r.Message)"
             return
         }
         # .old ファイルを消して完了
-        $keyDir = $script:Config['KEY_DIR']
+        $keyDir = $cfg['KEY_DIR']
         foreach ($name in @('client.key.old', 'token.old')) {
             $f = Join-Path $keyDir $name
             if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
         }
         $script:LastNewKeyId = ''
         $script:LastOldKeyId = ''
+        $script:RotationConfig = $null
         $script:RevokeArmed = $false
         Set-Status "完了しました。古い鍵（$oldId）を失効し、古い鍵ファイルを削除しました"
     } catch {
@@ -414,6 +421,7 @@ function Update-StatusView {
     if ($null -eq $Snapshot) {
         $lblServer.Text = '不明（状態取得失敗）'
         $lblFunnel.Text = '不明'
+        $txtConnections.Text = '状態取得失敗（最近の接続は不明）'
         $btnStop.Enabled = $true
         if ($btnStart.Focused) { [void]$btnStop.Focus() }
         $btnStart.Enabled = $false
