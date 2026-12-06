@@ -44,10 +44,15 @@ if ($answer -notmatch '^\s*[Yy]([Ee][Ss])?\s*$') {
 # 確認できる場合は確認する（KEY_FOLDER に client.key があれば照合）
 $newId = $r.NewCredentialId
 $oldId = $r.OldCredentialId
-$chk = Test-PcagentDriveKey -ExpectedKeyId $newId
+$cfg = Get-PcagentConfig
+if (-not $oldId -or -not $newId -or $oldId -eq $newId -or -not (Test-PcagentRotationTarget -Config $cfg -RotationConfig $r.RotationConfig)) {
+    Write-Err '登録時の設定または鍵 ID が一致しないため失効しません。'
+    exit 1
+}
+$chk = Test-PcagentDriveKey -ExpectedKeyId $newId -Config $cfg
 if ($chk.Verified) {
     Write-Info 'Drive の鍵を確認しました（ID 一致）。'
-} elseif ($chk.Message -match '見つかりません|ありません') {
+} elseif ($chk.Missing) {
     # 到達できない場合: ユーザーの回答（Y）を信じる（すでに上プロンプトで確認済み）
     Write-Info "注意: Drive の鍵フォルダを直接確認できませんでした（$($chk.Message)）。あなたの回答にもとづいて失効します。"
 } else {
@@ -57,15 +62,13 @@ if ($chk.Verified) {
     exit 1
 }
 
-$pcagent = Get-ExePath 'pcagent.exe'
-$res = Invoke-Captured -FilePath $pcagent -ArgumentList @('admin', 'revoke', $oldId)
-if ($res.ExitCode -ne 0) {
-    Write-Err "古い鍵（$oldId）の失効に失敗しました: $($res.Error)$($res.Output)"
+$res = Revoke-PcagentOldKey -OldKeyId $oldId -NewKeyId $newId -Config $cfg -RotationConfig $r.RotationConfig
+if (-not $res.Ok) {
+    Write-Err "古い鍵（$oldId）の失効に失敗しました: $($res.Message)"
     exit 1
 }
 
 # .old ファイルを削除
-$cfg = Get-PcagentConfig
 foreach ($name in @('client.key.old', 'token.old')) {
     $f = Join-Path $cfg['KEY_DIR'] $name
     if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
