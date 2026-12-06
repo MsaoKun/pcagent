@@ -53,11 +53,7 @@ try {
     # Check the actual script's UI configuration without opening WinForms.
     $gui = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'pcagent-gui.ps1'))
     Assert-True ($gui -match '(?m)^\$txtConnections\.WordWrap = \$true\s*$') 'word wrap enabled'
-    Assert-True ($gui -match '(?m)^\$txtConnections\.ScrollBars = ''Vertical''\s*    Write-Host 'Recent connection tests passed'
-} finally {
-    if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
-}
-) 'vertical scrolling only'
+    Assert-True ($gui -match '(?m)^\$txtConnections\.ScrollBars = ''Vertical''\s*$') 'vertical scrolling only'
     Write-Host 'Recent connection tests passed'
 } finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
