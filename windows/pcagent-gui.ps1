@@ -89,10 +89,10 @@ $btnCopy.Add_Click({
 $form.Controls.Add($btnCopy)
 $script:rowY += 36
 
-# ================================================================ 接続履歴
-Add-SectionLabel '接続履歴'
+# ================================================================ 最近の接続
+Add-SectionLabel '最近の接続（最大5件）'
 $lblConnHint = New-Object System.Windows.Forms.Label
-$lblConnHint.Text = '見覚えのない IP が出たら停止ボタンで止めてください。'
+$lblConnHint.Text = '直近5分の認証済みIP・最終時刻（接続中の保証なし）'
 $lblConnHint.AutoSize = $true
 $lblConnHint.MaximumSize = New-Object System.Drawing.Size(500, 0)
 $lblConnHint.ForeColor = [System.Drawing.Color]::DimGray
@@ -104,7 +104,7 @@ $txtConnections = New-Object System.Windows.Forms.TextBox
 $txtConnections.Multiline = $true
 $txtConnections.ReadOnly = $true
 $txtConnections.ScrollBars = 'Vertical'
-$txtConnections.WordWrap = $false
+$txtConnections.WordWrap = $true
 $txtConnections.BackColor = [System.Drawing.Color]::White
 $txtConnections.Font = New-Object System.Drawing.Font('Consolas', 9)
 $txtConnections.Location = New-Object System.Drawing.Point(24, $script:rowY)
@@ -414,6 +414,7 @@ function Update-StatusView {
     if ($null -eq $Snapshot) {
         $lblServer.Text = '不明（状態取得失敗）'
         $lblFunnel.Text = '不明'
+        $txtConnections.Text = '状態取得失敗（最近の接続は不明）'
         $btnStop.Enabled = $true
         if ($btnStart.Focused) { [void]$btnStop.Focus() }
         $btnStart.Enabled = $false

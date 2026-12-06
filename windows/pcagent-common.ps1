@@ -388,9 +388,11 @@ function Get-PcagentRuntimeState {
 
 function Get-PcagentSnapshot {
     $state = Get-PcagentRuntimeState
+    $connections = if ($state.Stopped) { 'サーバー停止中（接続なし）' }
+        else { Get-PcagentConnections }
     return [pscustomobject]@{
         Runtime = $state; Funnel = (Get-TailscaleFunnelState)
-        Url = (Get-FunnelUrl); Connections = @(Get-PcagentConnections)
+        Url = (Get-FunnelUrl); Connections = @($connections)
     }
 }
 
@@ -465,83 +467,71 @@ function Stop-PcagentServer {
     return [pscustomobject]@{ Ok = $ok; Message = ($msgs -join ' / ') }
 }
 
-# ---------------------------------------------------------------- 接続履歴（監査ログ）
-# audit.jsonl を集計して、IPごとの「件数 / 最終接続時刻 / 鍵ID」を出す。
-# 表示行（文字列配列）を返す。ログが無い・空なら 1 行目だけ案内メッセージ。
-# client_ip が無い古いエントリは remote_addr の IP にフォールバックする。
+# ---------------------------------------------------------------- 最近の接続（監査ログ）
+# Only authenticated HTTP requests within the last five minutes. An IP is
+# an observed address, not a device/session identity. The audit log is read
+# only; rejected requests and async job completion records remain on disk.
 function Get-PcagentConnections {
+    param([DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
     $cfg = Get-PcagentConfig
     $path = Join-Path $cfg['DATA_DIR'] 'audit.jsonl'
-    if (-not (Test-Path -LiteralPath $path)) {
-        return @('まだ記録がありません')
-    }
+    $empty = '直近5分の認証済み接続はありません'
+    if (-not (Test-Path -LiteralPath $path)) { return @($empty) }
 
-    # IP -> @{ Count; Last; Keys(hashtable of keyID -> $true) }
+    $cutoff = $Now.AddMinutes(-5)
     $stats = @{}
-    $order = @()   # 初出順（同件数のとき安定して並べるため）
+    $stream = $null
+    $reader = $null
     try {
-        $lines = @(Read-TextLines -Path $path)
+        # Go writes UTF-8 JSONL. Permit concurrent append and log rotation.
+        $sharing = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+        $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $sharing)
+        $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $true)
+        while ($null -ne ($line = $reader.ReadLine())) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            try { $obj = ConvertFrom-Json -InputObject $line -ErrorAction Stop } catch { continue }
+            if ($obj -isnot [pscustomobject]) { continue }
+
+            # server.wrap emits an empty result only after authentication.
+            # Reject records and asynchronous EXEC audit entries are not
+            # evidence of a newly authenticated client request.
+            if (-not $obj.PSObject.Properties['result'] -or $obj.result -cne '' -or
+                -not $obj.key_id -or $obj.method -notin @('GET','POST')) { continue }
+
+            $stamp = [DateTimeOffset]::MinValue
+            if (-not [DateTimeOffset]::TryParse([string]$obj.time,
+                    [Globalization.CultureInfo]::InvariantCulture,
+                    [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$stamp)) { continue }
+            if ($stamp -lt $cutoff -or $stamp -gt $Now) { continue }
+
+            $ip = [string]$obj.client_ip
+            if (-not $obj.PSObject.Properties['client_ip'] -and $obj.remote_addr) {
+                $ra = [string]$obj.remote_addr
+                if ($ra -match '^\[(.+)\]:\d+$') { $ip = $Matches[1] }
+                elseif ($ra -match '^([^:]+):\d+$') { $ip = $Matches[1] }
+                else { $ip = $ra }
+            }
+            if (-not $ip) { continue }
+            $address = $null
+            if (-not [Net.IPAddress]::TryParse($ip, [ref]$address)) { continue }
+            if ($address.IsIPv4MappedToIPv6) { $address = $address.MapToIPv4() }
+            $ip = $address.ToString()
+            if (-not $stats.ContainsKey($ip) -or $stamp -gt $stats[$ip].Last) {
+                $stats[$ip] = [pscustomobject]@{ IP = $ip; Last = $stamp }
+            }
+        }
     } catch {
         return @('監査ログを読めませんでした')
+    } finally {
+        if ($reader) { $reader.Dispose() }
+        if ($stream) { $stream.Dispose() }
     }
 
-    foreach ($line in $lines) {
-        $t = $line.Trim()
-        if (-not $t) { continue }
-        $obj = $null
-        try { $obj = $t | ConvertFrom-Json } catch { continue }  # 壊れた行は読み飛ばす
-        if (-not $obj) { continue }
-
-        # client_ip が無ければ remote_addr の IP（コロン前）を使う
-        $ip = ''
-        $hasCIP = $false
-        if ($obj.PSObject.Properties['client_ip']) { $hasCIP = $true }
-        if ($hasCIP -and $obj.client_ip) {
-            $ip = [string]$obj.client_ip
-        }
-        elseif (-not $hasCIP -and $obj.PSObject.Properties['remote_addr'] -and $obj.remote_addr) {
-            $ra = [string]$obj.remote_addr
-            # IPv6（[::1]:port）と IPv4（ip:port）の両方に対応
-            if ($ra -match '^\[(.+)\]:\d+$') { $ip = $Matches[1] }
-            elseif ($ra -match '^([^:]+):\d+$') { $ip = $Matches[1] }
-            else { $ip = $ra }
-        }
-        if (-not $ip) { continue }
-
-        $keyId = ''
-        if ($obj.PSObject.Properties['key_id'] -and $obj.key_id) { $keyId = [string]$obj.key_id }
-        $timeStr = ''
-        if ($obj.PSObject.Properties['time'] -and $obj.time) { $timeStr = [string]$obj.time }
-
-        if (-not $stats.ContainsKey($ip)) {
-            $stats[$ip] = @{ Count = 0; Last = ''; Keys = @{} }
-            $order += $ip
-        }
-        # note: $rec is read fresh each iteration; $stats[$ip]++ has a known
-        # PowerShell gotcha, so the count is incremented explicitly.
-        $stats[$ip].Count++
-        if ($timeStr -and $timeStr -gt $stats[$ip].Last) { $stats[$ip].Last = $timeStr }
-        if ($keyId) { $stats[$ip].Keys[$keyId] = $true }
+    if ($stats.Count -eq 0) { return @($empty) }
+    $sorted = @($stats.Values | Sort-Object -Property @{Expression={$_.Last};Descending=$true}, @{Expression={$_.IP};Descending=$false} | Select-Object -First 5)
+    foreach ($rec in $sorted) {
+        '{0}  {1}' -f $rec.Last.ToLocalTime().ToString('HH:mm:ss'), $rec.IP
     }
-
-    if ($order.Count -eq 0) {
-        return @('まだ記録がありません')
-    }
-
-    # 新しい順（最終接続時刻の降順）。時刻の比較は ISO 8601 文字列で可能。
-    $sorted = @($order | Sort-Object { $stats[$_].Last } -Descending | Select-Object -First 20)
-
-    $out = @()
-    foreach ($ip in $sorted) {
-        $rec = $stats[$ip]
-        $keys = ''
-        if ($rec.Keys.Count -gt 0) { $keys = ($rec.Keys.Keys | Select-Object -First 3) -join ', ' }
-        else { $keys = '（鍵IDなし）' }
-        $last = $rec.Last
-        if (-not $last) { $last = '時刻不明' }
-        $out += ("{0}  件数 {1}  最終 {2}  鍵ID {3}" -f $ip, $rec.Count, $last, $keys)
-    }
-    return $out
 }
 
 # ---------------------------------------------------------------- 初期化

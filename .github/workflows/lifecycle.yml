@@ -53,3 +53,4 @@ jobs:
             if ([Text.Encoding]::ASCII.GetString($bytes) -match '(?<!\r)\n|\r(?!\n)') { throw "Non-CRLF cmd: $($_.Name)" }
           }
           & .\windows\test-lifecycle.ps1
+          & .\windows\test-recent-connections.ps1
