@@ -15,6 +15,10 @@ $script:KeyInfo = Read-KeyInfo
 $script:LastNewKeyId = ''      # 「鍵を更新」で成功した新しいID（失効確認の対象）
 $script:LastOldKeyId = ''      # 更新前の古いID
 $script:RevokeArmed = $false   # 「コピー完了・古い鍵を失効」が有効か
+$script:Worker = $null
+$script:PendingAction = ''
+$script:NextRefresh = [DateTime]::UtcNow
+$script:CommonPath = Join-Path $PSScriptRoot 'pcagent-common.ps1'
 
 # ---------------------------------------------------------------- ウィンドウ
 $form = New-Object System.Windows.Forms.Form
@@ -114,36 +118,16 @@ $btnStart = New-Object System.Windows.Forms.Button
 $btnStart.Text = '起動'
 $btnStart.Location = New-Object System.Drawing.Point(24, $script:rowY)
 $btnStart.Size = New-Object System.Drawing.Size(100, 28)
-$btnStart.Add_Click({
-    Set-Status 'サーバーを起動しています…'
-    $btnStart.Enabled = $false
-    try {
-        $r = Start-PcagentServer
-        Set-Status $r.Message
-    } catch {
-        Set-Status "起動に失敗しました: $($_.Exception.Message)"
-    } finally {
-        Refresh-Status
-    }
-})
+$btnStart.Enabled = $false
+$btnStart.Add_Click({ Request-ServerAction 'start' })
 $form.Controls.Add($btnStart)
 
 $btnStop = New-Object System.Windows.Forms.Button
 $btnStop.Text = '停止'
 $btnStop.Location = New-Object System.Drawing.Point(134, $script:rowY)
 $btnStop.Size = New-Object System.Drawing.Size(100, 28)
-$btnStop.Add_Click({
-    Set-Status 'サーバーを停止しています…'
-    $btnStop.Enabled = $false
-    try {
-        $r = Stop-PcagentServer
-        Set-Status $r.Message
-    } catch {
-        Set-Status "停止に失敗しました: $($_.Exception.Message)"
-    } finally {
-        Refresh-Status
-    }
-})
+$btnStop.Enabled = $true
+$btnStop.Add_Click({ Request-ServerAction 'stop' })
 $form.Controls.Add($btnStop)
 $script:rowY += 36
 
@@ -171,6 +155,7 @@ $btnRotate.Text = '鍵を更新'
 $btnRotate.Location = New-Object System.Drawing.Point(280, ($script:rowY - 3))
 $btnRotate.Size = New-Object System.Drawing.Size(110, 26)
 $btnRotate.Add_Click({
+    if (Test-ServerActionBusy) { Set-Status 'サーバー操作中です'; return }
     $btnRotate.Enabled = $false
     try {
         $dateStr = $dtpExpiry.Value.ToString('yyyy-MM-dd')
@@ -211,6 +196,7 @@ $btnRevoke.Location = New-Object System.Drawing.Point(24, $script:rowY)
 $btnRevoke.Size = New-Object System.Drawing.Size(240, 28)
 $btnRevoke.Enabled = $false
 $btnRevoke.Add_Click({
+    if (Test-ServerActionBusy) { Set-Status 'サーバー操作中です'; return }
     $btnRevoke.Enabled = $false
     try {
         $newId = $script:LastNewKeyId
@@ -300,6 +286,7 @@ $btnSaveSettings.Text = '保存'
 $btnSaveSettings.Location = New-Object System.Drawing.Point(150, $script:rowY)
 $btnSaveSettings.Size = New-Object System.Drawing.Size(100, 26)
 $btnSaveSettings.Add_Click({
+    if (Test-ServerActionBusy) { Set-Status 'サーバー操作中です'; return }
     try {
         $cfg = Get-PcagentConfig
         $cfg['KEY_FOLDER'] = $txtKeyFolder.Text.Trim()
@@ -349,13 +336,8 @@ function Add-StatusLine {
 }
 
 # 接続情報・鍵・パスのラベル更新
-function Refresh-Status {
+function Update-KeyLabels {
     $script:KeyInfo = Read-KeyInfo
-    $url = Get-FunnelUrl
-    if ($url) { $lblUrl.Text = $url }
-    else {
-        $lblUrl.Text = '（Tailscale のマシン名から自動で入ります。入らない場合は手で入力してください）'
-    }
     if ($script:KeyInfo['CREDENTIAL_ID']) {
         $lblKeyId.Text = $script:KeyInfo['CREDENTIAL_ID']
         $lblExpires.Text = $script:KeyInfo['EXPIRES']
@@ -363,31 +345,144 @@ function Refresh-Status {
         $lblKeyId.Text = '未設定（初期設定を実行してください）'
         $lblExpires.Text = ''
     }
-    $serverRunning = Get-PcagentServerRunning
-    if ($serverRunning) { $lblServer.Text = '起動中' }
-    elseif (Get-PcagentProcessRunning) { $lblServer.Text = '確認中（status 応答なし）' }
-    else { $lblServer.Text = '停止中' }
-    # 起動中は「起動」を、停止中は「停止」を押せなくする
-    $btnStart.Enabled = -not $serverRunning
-    $btnStop.Enabled = $serverRunning
-    $fs = Get-TailscaleFunnelState
-    switch ($fs) {
-        'on'      { $lblFunnel.Text = 'オン' }
-        'off'     { $lblFunnel.Text = 'オフ' }
-        default   { $lblFunnel.Text = '不明' }
-    }
     $lblKeyInfo.Text = if ($script:KeyInfo['CREDENTIAL_ID']) { "$($script:KeyInfo['CREDENTIAL_ID'])（期限 $($script:KeyInfo['EXPIRES'])）" } else { '未設定（初期設定を実行してください）' }
-    $lblKeyDir.Text  = "ローカルの鍵フォルダ: $($script:Config['KEY_DIR'])"
+    $lblKeyDir.Text = "ローカルの鍵フォルダ: $($script:Config['KEY_DIR'])"
     $lblInstallDir.Text = "インストール先: $($script:Config['INSTALL_DIR'])"
-    # 接続履歴（監査ログの集計）。失敗しても状態表示は止めない。
+}
+
+function Test-ServerActionBusy {
+    return ($script:PendingAction -ne '' -or ($null -ne $script:Worker -and $script:Worker.Action -ne 'status'))
+}
+
+# All I/O for start/stop/status runs in one background PowerShell instance.
+# The UI timer only polls completion and applies results on the UI thread.
+function Start-StatusWorker {
+    param([string]$Action)
+    if ($null -ne $script:Worker) { return }
+    $ps = [PowerShell]::Create()
     try {
-        $conns = @(Get-PcagentConnections)
-        $txtConnections.Lines = $conns
-        $txtConnections.SelectionStart = 0
-        $txtConnections.ScrollToCaret()
+        [void]$ps.AddScript({
+            param($common, $action)
+            $ErrorActionPreference = 'Stop'
+            . $common
+            $result = $null
+            try {
+                switch ($action) {
+                    'start' { $result = Start-PcagentServer }
+                    'stop'  { $result = Stop-PcagentServer }
+                }
+            } catch {
+                $result = [pscustomobject]@{ Ok = $false; Message = "サーバー操作に失敗（$($_.Exception.GetType().Name)）" }
+            }
+            $snapshot = $null
+            try { $snapshot = Get-PcagentSnapshot } catch { }
+            [pscustomobject]@{ Result = $result; Snapshot = $snapshot }
+        }.ToString()).AddArgument($script:CommonPath).AddArgument($Action)
+        $script:Worker = [pscustomobject]@{ Pipeline = $ps; Async = $ps.BeginInvoke(); Action = $Action }
     } catch {
-        $txtConnections.Lines = @('接続履歴を読み取れませんでした')
+        $ps.Dispose()
+        Set-Status 'バックグラウンド処理を起動できませんでした'
+        $lblServer.Text = '不明（状態取得失敗）'
+        $lblFunnel.Text = '不明'
+        $btnStop.Enabled = $true
+        $btnStart.Enabled = $false
     }
+}
+
+function Request-ServerAction {
+    param([string]$Action)
+    if (Test-ServerActionBusy) { return }
+    # Keep the clicked button enabled during I/O. The busy guard prevents
+    # duplicate execution without moving focus into the key expiry picker.
+    $script:PendingAction = $Action
+    if ($Action -eq 'stop') {
+        $lblServer.Text = '停止処理中…'
+        $lblFunnel.Text = '確認中…'
+        Set-Status 'サーバーを停止しています…'
+    } else {
+        $lblServer.Text = '起動処理中…'
+        Set-Status 'サーバーを起動しています…'
+    }
+    if ($null -eq $script:Worker) {
+        $script:PendingAction = ''
+        Start-StatusWorker $Action
+    }
+}
+
+function Update-StatusView {
+    param($Snapshot, [string]$Action = 'status')
+    if ($null -eq $Snapshot) {
+        $lblServer.Text = '不明（状態取得失敗）'
+        $lblFunnel.Text = '不明'
+        $btnStop.Enabled = $true
+        if ($btnStart.Focused) { [void]$btnStop.Focus() }
+        $btnStart.Enabled = $false
+        return
+    }
+    $rt = $Snapshot.Runtime
+    if ($Snapshot.Url) { $lblUrl.Text = $Snapshot.Url }
+    else { $lblUrl.Text = '（URL 未確認）' }
+    if ($rt.Stopped) { $lblServer.Text = '停止中（ポート閉鎖確認済み）' }
+    elseif ($rt.Running) { $lblServer.Text = '起動中' }
+    else { $lblServer.Text = "異常・確認中（サービス: $($rt.Service)、ポート: $($rt.Port)）" }
+    switch ($Snapshot.Funnel) {
+        'on'       { $lblFunnel.Text = 'オン（公開設定あり）' }
+        'off'      { $lblFunnel.Text = 'オフ（公開解除設定確認済み）' }
+        'occupied' { $lblFunnel.Text = '他用途で使用中' }
+        default    { $lblFunnel.Text = '不明（要確認）' }
+    }
+    $startEnabled = ($rt.Stopped -or ($rt.Running -and $Snapshot.Funnel -eq 'off')) -and $Snapshot.Funnel -in @('on','off')
+    $stopEnabled = -not ($rt.Stopped -and $Snapshot.Funnel -eq 'off')
+    # Enable the destination before disabling the focused button. For a
+    # completed stop, explicitly select Start (or Copy if Start unavailable).
+    if ($startEnabled) { $btnStart.Enabled = $true }
+    if ($stopEnabled) { $btnStop.Enabled = $true }
+    if (($btnStop.Focused -or $Action -eq 'stop') -and -not $stopEnabled) {
+        if ($startEnabled) { [void]$btnStart.Focus() } else { [void]$btnCopy.Focus() }
+    } elseif (($btnStart.Focused -or $Action -eq 'start') -and -not $startEnabled) {
+        if ($stopEnabled) { [void]$btnStop.Focus() } else { [void]$btnCopy.Focus() }
+    }
+    $btnStart.Enabled = $startEnabled
+    $btnStop.Enabled = $stopEnabled
+    $txtConnections.Lines = [string[]]@($Snapshot.Connections)
+    $txtConnections.SelectionStart = 0
+    $txtConnections.ScrollToCaret()
+}
+
+function Refresh-Status {
+    Update-KeyLabels
+    $script:NextRefresh = [DateTime]::UtcNow
+    if ($null -eq $script:Worker -and -not (Test-ServerActionBusy)) { Start-StatusWorker 'status' }
+}
+
+function Complete-StatusWorker {
+    $w = $script:Worker
+    if ($null -eq $w -or -not $w.Async.IsCompleted) { return }
+    $data = $null
+    try {
+        $items = @($w.Pipeline.EndInvoke($w.Async))
+        if ($items.Count -eq 1) { $data = $items[0] }
+    } catch { }
+    finally {
+        $w.Pipeline.Dispose()
+        $script:Worker = $null
+    }
+    if ($script:PendingAction) {
+        $next = $script:PendingAction
+        $script:PendingAction = ''
+        Start-StatusWorker $next
+        return
+    }
+    if ($w.Action -ne 'status') {
+        if ($data -and $data.Result) {
+            if ($data.Result.Ok) { Set-Status $data.Result.Message }
+            else { Set-Status ("未完了: " + $data.Result.Message) }
+        } else { Set-Status '操作結果を確認できませんでした' }
+    }
+    $snapshot = $null
+    if ($data) { $snapshot = $data.Snapshot }
+    Update-StatusView -Snapshot $snapshot -Action $w.Action
+    $script:NextRefresh = [DateTime]::UtcNow.AddSeconds(5)
 }
 
 # ================================================================ 初回チェック
@@ -405,9 +500,32 @@ function Invoke-FirstRunIfNeeded {
 }
 
 # ================================================================ 起動
-Refresh-Status
 Invoke-FirstRunIfNeeded
 Refresh-Status
 
-[void]$form.ShowDialog()
-$form.Dispose()
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 150
+$timer.Add_Tick({
+    Complete-StatusWorker
+    if ($null -eq $script:Worker -and [DateTime]::UtcNow -ge $script:NextRefresh) {
+        Start-StatusWorker 'status'
+    }
+})
+$form.Add_FormClosing({
+    param($sender, $e)
+    if (Test-ServerActionBusy) {
+        $e.Cancel = $true
+        Set-Status '起動・停止処理の完了を確認してから閉じてください'
+    }
+})
+$timer.Start()
+try { [void]$form.ShowDialog() }
+finally {
+    $timer.Stop()
+    $timer.Dispose()
+    if ($null -ne $script:Worker) {
+        try { $script:Worker.Pipeline.Stop() } catch { }
+        $script:Worker.Pipeline.Dispose()
+    }
+    $form.Dispose()
+}
