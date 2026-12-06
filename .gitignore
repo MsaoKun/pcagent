@@ -1,8 +1,8 @@
 # build outputs
-pcagent.exe
-pcctl
-pcctl.exe
-pcagent-linux
+/pcagent.exe
+/pcctl
+/pcctl.exe
+/pcagent-linux
 *.zip
 # runtime state (never commit)
 /data/
