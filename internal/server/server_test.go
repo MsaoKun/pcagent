@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
@@ -68,7 +69,15 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatal(err)
 	}
 	ts := httptest.NewServer(srv.Handler())
-	t.Cleanup(ts.Close)
+	t.Cleanup(func() {
+		srv.BeginShutdown()
+		ts.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.WaitJobs(ctx); err != nil {
+			t.Errorf("test server cleanup: %v", err)
+		}
+	})
 	return &testEnv{
 		srv: srv, ts: ts, cred: &cred, token: token,
 		key: []byte(auth.FormatPrivateKey(priv)), keyID: cred.CredentialID,

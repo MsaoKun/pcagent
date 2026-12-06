@@ -50,8 +50,8 @@ type threadEntry struct {
 
 var jobHandles = struct {
 	sync.Mutex
-	m map[int]syscall.Handle
-}{m: make(map[int]syscall.Handle)}
+	m map[*exec.Cmd]syscall.Handle
+}{m: make(map[*exec.Cmd]syscall.Handle)}
 
 func configureProc(cmd *exec.Cmd) {
 	// Start suspended so no child can escape before assignment.
@@ -123,7 +123,7 @@ func attachToJob(cmd *exec.Cmd) error {
 		return err
 	}
 	jobHandles.Lock()
-	jobHandles.m[cmd.Process.Pid] = job
+	jobHandles.m[cmd] = job
 	jobHandles.Unlock()
 	keep = true
 	return nil
@@ -135,8 +135,8 @@ func takeJob(cmd *exec.Cmd) (syscall.Handle, bool) {
 	}
 	jobHandles.Lock()
 	defer jobHandles.Unlock()
-	h, ok := jobHandles.m[cmd.Process.Pid]
-	delete(jobHandles.m, cmd.Process.Pid)
+	h, ok := jobHandles.m[cmd]
+	delete(jobHandles.m, cmd)
 	return h, ok
 }
 
