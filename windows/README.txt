@@ -18,8 +18,8 @@ pcagent GUI — 使い方
   3. 初回は自動で初期設定が実行されます
      （データ作成 → 鍵の生成 → 鍵の登録、期限は今日+1年）。
   4. 画面の手順に従い、keys フォルダの client.key と token を
-     Google Drive の鍵フォルダ（例: Google Drive の鍵フォルダ）へコピー。
-  5. Gemini 側で /tmp/pcctl にコピーして pcctl で接続。
+     Google Drive の鍵フォルダ（例: G:\マイドライブ\pcagent-keys）へコピー。
+  5. 接続する側で /tmp/pcctl にコピーして pcctl で接続。
 
 日常の操作（GUI）
   ・「AIに渡す情報をコピー」… URL・鍵ID・Drive フォルダ名をまとめた文を

@@ -274,6 +274,7 @@ function Get-TailscaleFunnelState {
         if ($LASTEXITCODE -ne 0) { return 'unknown' }
     } catch { return 'unknown' }
     if ($out -match '(?im)^\s*(?:is|:\s*)?off\b') { return 'off' }
+    if ($out -match '(?im)no serve config') { return 'off' }
     if ($out -match '(?im)\b(on|enabled|running|serving)\b') { return 'on' }
     return 'unknown'
 }
@@ -536,7 +537,7 @@ function Invoke-InitializePcagentInternal {
 
 次の手順:
 1. client.key と token を $keyDir から Google Drive の鍵フォルダ（$keyFolder）にコピーしてください。
-2. Gemini 側で /tmp/pcctl にコピーして pcctl で接続できます。
+2. 接続する側で /tmp/pcctl にコピーして pcctl で接続できます。
 "@
     return [pscustomobject]@{ Ok = $true; Message = $msg }
 }

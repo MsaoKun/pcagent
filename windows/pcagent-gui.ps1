@@ -88,7 +88,7 @@ $script:rowY += 36
 # ================================================================ 接続履歴
 Add-SectionLabel '接続履歴'
 $lblConnHint = New-Object System.Windows.Forms.Label
-$lblConnHint.Text = 'いつもは Gemini の VM から 1 個だけのはず。見覚えのない IP が出たら停止ボタンで止めてください。'
+$lblConnHint.Text = '見覚えのない IP が出たら停止ボタンで止めてください。'
 $lblConnHint.AutoSize = $true
 $lblConnHint.MaximumSize = New-Object System.Drawing.Size(500, 0)
 $lblConnHint.ForeColor = [System.Drawing.Color]::DimGray
