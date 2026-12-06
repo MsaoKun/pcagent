@@ -440,6 +440,7 @@ function Start-PcagentServer {
 function Stop-PcagentServer {
     $msgs = @()
     $ok = $true
+    $commands = @()
     # Cut off the public entry first; attempt local shutdown even if this fails.
     $fs = Get-TailscaleFunnelState
     if ($fs -eq 'on') {
@@ -447,8 +448,9 @@ function Stop-PcagentServer {
         try {
             if (-not $ts) { throw 'tailscale unavailable' }
             $r = Invoke-Captured -FilePath $ts.Source -ArgumentList @('funnel','--https=443','off')
+            $commands += [pscustomobject]@{ Command = 'funnel off'; ExitCode = $r.ExitCode }
             if ($r.ExitCode -ne 0) { $ok = $false; $msgs += "Funnel 停止コマンド失敗（終了コード $($r.ExitCode)）" }
-        } catch { $ok = $false; $msgs += 'Funnel 停止コマンドを実行できませんでした' }
+        } catch { $commands += [pscustomobject]@{ Command = 'funnel off'; ExitCode = $null }; $ok = $false; $msgs += 'Funnel 停止コマンドを実行できませんでした' }
     } elseif ($fs -in @('unknown','occupied')) {
         $ok = $false
         $msgs += 'Funnel 443 の状態不明または他用途のため変更しません'
@@ -457,8 +459,9 @@ function Stop-PcagentServer {
     foreach ($id in $p.Ids) {
         try {
             $r = Invoke-Captured -FilePath "$env:SystemRoot\System32\taskkill.exe" -ArgumentList @('/PID',[string]$id,'/T','/F')
+            $commands += [pscustomobject]@{ Command = "taskkill PID $id"; ExitCode = $r.ExitCode }
             if ($r.ExitCode -ne 0) { $ok = $false; $msgs += "taskkill PID $id 失敗（終了コード $($r.ExitCode)）" }
-        } catch { $ok = $false; $msgs += "PID $id の停止要求失敗" }
+        } catch { $commands += [pscustomobject]@{ Command = "taskkill PID $id"; ExitCode = $null }; $ok = $false; $msgs += "PID $id の停止要求失敗" }
     }
     $state = Wait-PcagentRuntime -WantRunning $false
     $fs = Get-TailscaleFunnelState
@@ -468,7 +471,101 @@ function Stop-PcagentServer {
     } else { $msgs += 'サーバーの停止・待受ポート閉鎖を確認しました' }
     if ($fs -eq 'off') { $msgs += 'Funnel 公開解除設定を確認しました' }
     else { $ok = $false; $msgs += "Funnel 停止未確認（$fs）" }
-    return [pscustomobject]@{ Ok = $ok; Message = ($msgs -join ' / ') }
+    return [pscustomobject]@{
+        Ok = $ok; Message = ($msgs -join ' / '); Stopped = [bool]$state.Stopped
+        Port = $state.Port; Funnel = $fs; ProcessIds = @($state.ProcessIds)
+        ProcessUnknown = [bool]$state.ProcessUnknown; Commands = @($commands)
+    }
+}
+
+# Keep the GUI runspace as the asynchronous coordinator, but execute stop
+# in a fresh Windows PowerShell process with the GUI's existing OS token.
+# No elevation, extra service, remote command, or on-disk result is needed.
+function Invoke-PcagentStopProcess {
+    param(
+        [Parameter(Mandatory = $true)][string]$CommonPath,
+        [ValidateRange(1, 300000)][int]$TimeoutMs = 120000
+    )
+    try {
+        $common = [IO.Path]::GetFullPath($CommonPath)
+        if (-not [IO.File]::Exists($common)) { throw 'common script missing' }
+        # A literal quoted path in an encoded script avoids shell interpolation,
+        # including paths with spaces, Japanese characters, and apostrophes.
+        $literal = "'" + $common.Replace("'", "''") + "'"
+        $command = '$ErrorActionPreference = ''Stop''; $common = ' + $literal + [Environment]::NewLine + @'
+try {
+    . $common
+    $result = Stop-PcagentServer
+    if ($null -eq $result -or $result.Ok -isnot [bool]) { throw 'Invalid stop result' }
+    $payload = [pscustomobject]@{
+        Result = $result
+        WorkerPid = $PID
+        WorkerSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    }
+    $json = ConvertTo-Json -InputObject $payload -Depth 6 -Compress
+    # Base64 transports UTF-8 Japanese text through Windows PowerShell 5.1's
+    # console encoding without relying on the parent's console code page.
+    [Console]::WriteLine('PCAGENT_STOP_V1:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))
+    if ($result.Ok) { exit 0 }
+    exit 1
+} catch {
+    # Do not echo arbitrary exception text or captured process output.
+    [Console]::Error.WriteLine('pcagent stop worker: ' + $_.Exception.GetType().Name)
+    exit 2
+}
+'@
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+        $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $r = Invoke-Captured -FilePath $exe -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded) -WorkingDirectory (Split-Path -Parent $common) -TimeoutMs $TimeoutMs
+    } catch {
+        return [pscustomobject]@{ Ok = $false; Message = '独立 PowerShell の起動に失敗しました'; ExitCode = $null; Port = 'unknown'; Funnel = 'unknown' }
+    }
+
+    if ($r.ExitCode -eq -1) {
+        # The existing bounded capture helper kills the child on timeout.
+        # The stop may already have partially executed; never infer success.
+        $message = if ($r.Error -eq 'command timed out') { '独立 PowerShell がタイムアウトしました（停止結果不明）' }
+            else { '独立 PowerShell の出力取得に失敗しました（停止結果不明）' }
+        return [pscustomobject]@{ Ok = $false; Message = $message; ExitCode = -1; Port = 'unknown'; Funnel = 'unknown' }
+    }
+
+    try {
+        $records = @($r.Output -split '\r?\n' | Where-Object { $_ -match '^PCAGENT_STOP_V1:[A-Za-z0-9+/=]+$' })
+        if ($records.Count -ne 1 -or $r.ExitCode -notin @(0,1)) { throw 'Missing stop result' }
+        $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($records[0].Substring('PCAGENT_STOP_V1:'.Length)))
+        $data = ConvertFrom-Json -InputObject $json -ErrorAction Stop
+        $result = $data.Result
+        if ($result.Ok -isnot [bool] -or $result.Stopped -isnot [bool] -or
+            $result.ProcessUnknown -isnot [bool] -or
+            $result.Port -notin @('open','closed','unknown') -or
+            $result.Funnel -notin @('on','off','unknown','occupied') -or
+            $result.Ok -ne ($r.ExitCode -eq 0) -or
+            ($result.Ok -and (-not $result.Stopped -or $result.ProcessUnknown -or
+                @($result.ProcessIds).Count -ne 0 -or $result.Port -ne 'closed' -or $result.Funnel -ne 'off'))) {
+            throw 'Inconsistent stop result'
+        }
+        $result | Add-Member -NotePropertyName ExitCode -NotePropertyValue $r.ExitCode
+        $result | Add-Member -NotePropertyName WorkerPid -NotePropertyValue $data.WorkerPid
+        $result | Add-Member -NotePropertyName WorkerSession -NotePropertyValue $data.WorkerSession
+        # Show the child exit code and each native command's exit code, even on
+        # success; the GUI also performs its own subsequent snapshot.
+        $codes = @()
+        foreach ($entry in @($result.Commands)) {
+            if ($null -ne $entry) {
+                $code = if ($null -eq $entry.ExitCode) { '不明' } else { [string]$entry.ExitCode }
+                $codes += "$($entry.Command)=$code"
+            }
+        }
+        $detail = "独立 PowerShell exit=$($r.ExitCode); PID=$($data.WorkerPid); Session=$($data.WorkerSession); Port=$($result.Port); Funnel=$($result.Funnel)"
+        if ($codes.Count) { $detail += '; ' + ($codes -join ', ') }
+        $result.Message = "$($result.Message) / $detail"
+        return $result
+    } catch {
+        return [pscustomobject]@{
+            Ok = $false; Message = "独立 PowerShell の停止結果を取得できませんでした（exit $($r.ExitCode)）"
+            ExitCode = $r.ExitCode; Port = 'unknown'; Funnel = 'unknown'
+        }
+    }
 }
 
 # ---------------------------------------------------------------- 最近の接続（監査ログ）

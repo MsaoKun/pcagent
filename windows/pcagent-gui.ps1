@@ -376,13 +376,18 @@ function Start-StatusWorker {
             try {
                 switch ($action) {
                     'start' { $result = Start-PcagentServer }
-                    'stop'  { $result = Stop-PcagentServer }
+                    'stop'  { $result = Invoke-PcagentStopProcess -CommonPath $common }
                 }
             } catch {
                 $result = [pscustomobject]@{ Ok = $false; Message = "サーバー操作に失敗（$($_.Exception.GetType().Name)）" }
             }
             $snapshot = $null
             try { $snapshot = Get-PcagentSnapshot } catch { }
+            if ($action -eq 'stop' -and $result.Ok -and
+                ($null -eq $snapshot -or -not $snapshot.Runtime.Stopped -or $snapshot.Funnel -ne 'off')) {
+                $result.Ok = $false
+                $result.Message += ' / GUI 側の再確認と一致しません（要確認）'
+            }
             [pscustomobject]@{ Result = $result; Snapshot = $snapshot }
         }.ToString()).AddArgument($script:CommonPath).AddArgument($Action)
         $script:Worker = [pscustomobject]@{ Pipeline = $ps; Async = $ps.BeginInvoke(); Action = $Action }
