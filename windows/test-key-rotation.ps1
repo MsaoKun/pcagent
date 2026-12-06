@@ -79,6 +79,91 @@ try {
     Assert-True ($env:USERPROFILE -eq $profile -and $env:PCCTL_KEY_FILE -eq 'sentinel-key-path' -and $env:PCCTL_TOKEN_FILE -eq 'sentinel-token-path') 'caller environment unchanged'
     Assert-True (-not (Test-Path -LiteralPath ($profileConfig + '.bak-pcagent'))) 'no backup side effect'
     Write-Host 'Isolated key verification and targeted revocation passed'
+
+    # Real first-run and rotation with a legacy settings file and no local
+    # copy of the previous credential, as in an existing Drive-only setup.
+    $script:LayoutRoot = Join-Path $root 'layout'
+    function Get-ScriptRoot { return $script:LayoutRoot }
+    [void](New-Item -ItemType Directory -Path $script:LayoutRoot)
+    $settings = Get-SettingsPath
+    $layoutListener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+    $layoutListener.Start()
+    try { $layoutPort = $layoutListener.LocalEndpoint.Port } finally { $layoutListener.Stop() }
+    [IO.File]::WriteAllLines($settings, [string[]]@('INSTALL_DIR=.','DATA_DIR=data','KEY_DIR=keys','KEY_FOLDER=drive',"LISTEN=127.0.0.1:$layoutPort"))
+    $layout = Get-PcagentConfig
+    $vm = Join-Path $script:LayoutRoot 'vm-keys'
+    $manage = Join-Path $script:LayoutRoot 'keys'
+    $assertNames = @('client.key','client.pub','token')
+    Assert-True ($layout.VM_KEYS_DIR -eq $vm -and -not (Test-Path -LiteralPath $vm)) 'legacy config default is lazy'
+    $settingsHash = (Get-FileHash -LiteralPath $settings).Hash
+    $date = (Get-Date).AddDays(2).ToString('yyyy-MM-dd')
+    $init = Invoke-InitializePcagentInternal -Config $layout -Expires $date
+    Assert-True $init.Ok ('first run: ' + $init.Message)
+    Assert-True (@(Get-ChildItem -LiteralPath $vm -Force).Count -eq 3) 'first run contains exactly three distribution files'
+    foreach ($name in $assertNames) { Assert-True (Test-Path -LiteralPath (Join-Path $vm $name) -PathType Leaf) "first run file $name" }
+    Assert-True (@(Get-ChildItem -LiteralPath $manage -Force).Count -eq 1) 'first run management contains metadata only'
+    $idA = (Read-KeyInfo)['CREDENTIAL_ID']
+    $drive = $layout.KEY_FOLDER
+    [void](New-Item -ItemType Directory -Path $drive)
+    foreach ($name in $assertNames) { Move-Item -LiteralPath (Join-Path $vm $name) -Destination (Join-Path $drive $name) }
+    Remove-Item -LiteralPath $vm
+    $metadataHash = (Get-FileHash -LiteralPath (Get-KeyInfoPath)).Hash
+    Assert-True (-not (Get-PcagentIsFirstRun)) 'existing Drive-only installation not first run'
+    [void](Get-PcagentConfig)
+    Assert-True (-not (Test-Path -LiteralPath $vm) -and (Get-FileHash -LiteralPath (Get-KeyInfoPath)).Hash -eq $metadataHash -and (Get-FileHash -LiteralPath $settings).Hash -eq $settingsHash) 'read-only upgrade preserves existing metadata and settings'
+    $layoutProc = Start-Process -FilePath $agent -ArgumentList (Join-NativeArguments @('serve','--data-dir',$layout.DATA_DIR,'--listen',$layout.LISTEN,'--install-dir',$layout.INSTALL_DIR)) -PassThru -WindowStyle Hidden
+    try {
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        do {
+            $ready = Test-PcagentHttpAlive -Listen $layout.LISTEN
+            if ($ready) { break }
+            Start-Sleep -Milliseconds 200
+        } while ([DateTime]::UtcNow -lt $deadline)
+        Assert-True $ready 'layout server ready'
+        function Get-PcagentProcessRunning { return $true }
+        Assert-True (Test-PcagentDriveKey -Config $layout -ExpectedKeyId $idA).Verified 'existing Drive key authenticates'
+        $rotation = Update-PcagentKey -NewExpiresDate $date
+        Assert-True $rotation.Ok ('rotate Drive-only: ' + $rotation.Message)
+        $idB = $rotation.NewCredentialId
+        Assert-True ($rotation.OldCredentialId -eq $idA -and $idA -ne $idB) 'rotation preserves old identity'
+        Assert-True (Test-PcagentDriveKey -Config $layout -ExpectedKeyId $idA).Verified 'old Drive key still valid before revoke'
+        Assert-True (Test-PcagentKeyConnection -KeyDirectory $vm -Config $layout -ExpectedKeyId $idB).Verified 'new VM bundle authenticates'
+        Assert-True (@(Get-ChildItem -LiteralPath $manage -Force).Count -eq 1 -and @(Get-ChildItem -LiteralPath $vm -Force).Count -eq 3) 'metadata-only management and complete VM bundle'
+        foreach ($name in $assertNames) { Copy-Item -LiteralPath (Join-Path $vm $name) -Destination (Join-Path $drive $name) -Force }
+        Assert-True (Test-PcagentDriveKey -Config $layout -ExpectedKeyId $idB).Verified 'copied new Drive bundle authenticates'
+        Assert-True (Revoke-PcagentOldKey -OldKeyId $idA -NewKeyId $idB -Config $layout -RotationConfig $rotation.RotationConfig).Ok 'revoke old test key'
+        $hashes = @{}
+        foreach ($name in $assertNames) { $hashes[$name] = (Get-FileHash -LiteralPath (Join-Path $vm $name)).Hash }
+        $rotation2 = Update-PcagentKey -NewExpiresDate $date
+        Assert-True $rotation2.Ok ('rotate existing bundle: ' + $rotation2.Message)
+        $idC = $rotation2.NewCredentialId
+        $backup = Join-Path $manage '.old'
+        foreach ($name in $assertNames) {
+            Assert-True ((Get-FileHash -LiteralPath (Join-Path $backup $name)).Hash -eq $hashes[$name]) "previous bundle backed up: $name"
+        }
+        Assert-True (Test-PcagentDriveKey -Config $layout -ExpectedKeyId $idB).Verified 'previous Drive key stays valid'
+        Assert-True (Test-PcagentKeyConnection -KeyDirectory $vm -Config $layout -ExpectedKeyId $idC).Verified 'second VM bundle authenticates'
+        foreach ($name in $assertNames) { Copy-Item -LiteralPath (Join-Path $vm $name) -Destination (Join-Path $drive $name) -Force }
+        Assert-True (Revoke-PcagentOldKey -OldKeyId $idB -NewKeyId $idC -Config $layout -RotationConfig $rotation2.RotationConfig).Ok 'revoke backed-up key'
+        Assert-True (-not (Test-Path -LiteralPath $backup) -and @(Get-ChildItem -LiteralPath $manage -Force).Count -eq 1) 'backup removed only after revoke'
+        Assert-True (Test-PcagentDriveKey -Config $layout -ExpectedKeyId $idC).Verified 'latest Drive key valid'
+        Set-PcagentConfigFile -Config $layout
+        Assert-True ((Get-PcagentConfig).VM_KEYS_DIR -eq $vm) 'default survives settings roundtrip'
+        $layout.VM_KEYS_DIR = Join-Path $script:LayoutRoot 'custom vm keys'
+        Set-PcagentConfigFile -Config $layout
+        Assert-True ((Get-PcagentConfig).VM_KEYS_DIR -eq $layout.VM_KEYS_DIR) 'custom path survives settings roundtrip'
+        $overlap = $layout.Clone()
+        $overlap.VM_KEYS_DIR = $manage
+        $rejected = $false
+        try { Assert-PcagentVmLayout -Config $overlap } catch { $rejected = $true }
+        Assert-True $rejected 'reject overlapping directories'
+        Write-Host 'VM key layout, legacy upgrade, real rotation and backup cleanup passed'
+    } finally {
+        if ($layoutProc) {
+            try { if (-not $layoutProc.HasExited) { $layoutProc.Kill(); [void]$layoutProc.WaitForExit(5000) } }
+            finally { $layoutProc.Dispose() }
+        }
+    }
 } finally {
     if ($proc) {
         try { if (-not $proc.HasExited) { $proc.Kill(); [void]$proc.WaitForExit(5000) } } finally { $proc.Dispose() }

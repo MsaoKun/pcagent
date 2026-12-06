@@ -240,12 +240,14 @@ function Write-KeyInfo {
     $path = Join-Path $dir 'key-info.txt'
     $text = "CREDENTIAL_ID=$CredentialId`nEXPIRES=$Expires`n"
     $temp = Join-Path $dir ('.key-info-' + [guid]::NewGuid().ToString('N'))
+    $backup = $temp + '.bak'
     try {
         [IO.File]::WriteAllText($temp, $text, (New-Object Text.UTF8Encoding($false)))
-        if ([IO.File]::Exists($path)) { [IO.File]::Replace($temp, $path, $null) }
+        if ([IO.File]::Exists($path)) { [IO.File]::Replace($temp, $path, $backup) }
         else { [IO.File]::Move($temp, $path) }
     } finally {
         if ([IO.File]::Exists($temp)) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+        if ([IO.File]::Exists($backup)) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
     }
 }
 
