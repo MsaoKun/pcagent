@@ -919,7 +919,7 @@ function Update-PcagentKey {
             '--data-dir', $cfg['DATA_DIR'],
             '--pub-key',  (Join-Path $tmpDir 'client.pub'),
             '--token-file', (Join-Path $tmpDir 'token'),
-            '--expires',  "$NewExpiresDate" + 'T00:00:00Z'
+            '--expires',  "${NewExpiresDate}T00:00:00Z"
         )
         if ($r.ExitCode -ne 0) {
             return [pscustomobject]@{ Ok = $false; Message = "新しい鍵の登録に失敗しました（exit $($r.ExitCode)）" }
@@ -1096,7 +1096,7 @@ function Get-HandoffText {
         '自宅PCに接続してください。',
         "URL: $url",
         "鍵ID: $($info['CREDENTIAL_ID'])（期限 $($info['EXPIRES'])）",
-        "VM 用の鍵一式（client.key、client.pub、token）は Google Drive の「$folderName」フォルダにあります。PC で更新した場合は vm-keys（VM_KEYS_DIR）の中身3点だけを Drive へコピーします。VM では Drive から /tmp/pcctl にコピーして、pcctl で接続してください。"
+        "接続に必要な client.key と token は Google Drive の「$folderName」フォルダにあります。PC で鍵を更新した場合は vm-keys（VM_KEYS_DIR）の中身3点（client.key、client.pub、token）だけを Drive へコピーします。VM では Drive から /tmp/pcctl にコピーして、pcctl で接続してください。"
     )
     return ($lines -join "`r`n")
 }
