@@ -52,7 +52,7 @@ try {
     $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
     $listener.Start()
     try { $port = $listener.LocalEndpoint.Port } finally { $listener.Stop() }
-    $cfg = @{ DATA_DIR = $data; KEY_DIR = $old; KEY_FOLDER = $new; LISTEN = "127.0.0.1:$port" }
+    $cfg = @{ DATA_DIR = $data; KEY_DIR = $old; VM_KEYS_DIR = (Join-Path $root 'vm-keys'); KEY_FOLDER = $new; LISTEN = "127.0.0.1:$port" }
     $snapshot = $cfg.Clone()
     $argsForServer = @('serve','--data-dir',$data,'--listen',$cfg.LISTEN,'--install-dir',$script:TestBin)
     $proc = Start-Process -FilePath $agent -ArgumentList (Join-NativeArguments $argsForServer) -PassThru -WindowStyle Hidden

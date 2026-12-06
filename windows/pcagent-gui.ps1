@@ -81,7 +81,7 @@ $btnCopy.Add_Click({
     try {
         $text = Get-HandoffText
         [System.Windows.Forms.Clipboard]::SetText($text)
-        Set-Status 'コピーしました'
+        Set-Status 'AI に渡す案内をコピーしました（鍵ファイル本体は vm-keys から Drive へ）'
     } catch {
         Set-Status "コピーに失敗しました: $($_.Exception.Message)"
         [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'pcagent', 'OK', 'Error')
@@ -157,6 +157,7 @@ $btnRotate.Location = New-Object System.Drawing.Point(280, ($script:rowY - 3))
 $btnRotate.Size = New-Object System.Drawing.Size(110, 26)
 $btnRotate.Add_Click({
     if (Test-ServerActionBusy) { Set-Status 'サーバー操作中です'; return }
+    if ($script:RevokeArmed) { Set-Status '前回の鍵更新の Drive コピー・失効確認を先に完了してください'; return }
     $btnRotate.Enabled = $false
     try {
         $dateStr = $dtpExpiry.Value.ToString('yyyy-MM-dd')
@@ -219,7 +220,7 @@ $btnRevoke.Add_Click({
         } elseif ($chk.Missing) {
             # Drive に到達できない場合は確認ダイアログ
             $ans = [System.Windows.Forms.MessageBox]::Show(
-                "Drive の鍵フォルダを確認できませんでした。`r`nDrive にコピーしましたか？",
+                "Drive の鍵フォルダを確認できませんでした。`r`nvm-keys の中身3点を Drive にコピーしましたか？",
                 'pcagent', 'YesNo', 'Question')
             if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) { $verified = $true }
         } else {
@@ -245,7 +246,7 @@ $btnRevoke.Add_Click({
         $script:LastOldKeyId = ''
         $script:RotationConfig = $null
         $script:RevokeArmed = $false
-        Set-Status "完了しました。古い鍵（$oldId）を失効し、古い鍵ファイルを削除しました"
+        Set-Status "完了しました。古い鍵（$oldId）を失効しました。$($r.Message)"
     } catch {
         Set-Status "失効処理に失敗しました: $($_.Exception.Message)"
     } finally {
@@ -259,7 +260,7 @@ $script:rowY += 40
 # ================================================================ 設定
 Add-SectionLabel '設定'
 $lblFolderCap = New-Object System.Windows.Forms.Label
-$lblFolderCap.Text = '鍵フォルダ:'
+$lblFolderCap.Text = 'Drive 鍵フォルダ:'
 $lblFolderCap.AutoSize = $true
 $lblFolderCap.Location = New-Object System.Drawing.Point(24, ($script:rowY + 3))
 $form.Controls.Add($lblFolderCap)
@@ -353,7 +354,7 @@ function Update-KeyLabels {
         $lblExpires.Text = ''
     }
     $lblKeyInfo.Text = if ($script:KeyInfo['CREDENTIAL_ID']) { "$($script:KeyInfo['CREDENTIAL_ID'])（期限 $($script:KeyInfo['EXPIRES'])）" } else { '未設定（初期設定を実行してください）' }
-    $lblKeyDir.Text = "ローカルの鍵フォルダ: $($script:Config['KEY_DIR'])"
+    $lblKeyDir.Text = "VM へ渡す鍵: $($script:Config['VM_KEYS_DIR'])"
     $lblInstallDir.Text = "インストール先: $($script:Config['INSTALL_DIR'])"
 }
 

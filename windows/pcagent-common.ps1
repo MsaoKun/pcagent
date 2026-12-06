@@ -55,6 +55,7 @@ function Get-PcagentConfig {
         INSTALL_DIR = $root
         DATA_DIR    = (Join-Path $root 'data')
         KEY_DIR     = (Join-Path $root 'keys')
+        VM_KEYS_DIR = (Join-Path $root 'vm-keys')
         KEY_FOLDER  = 'pcagent-keys'
         LISTEN      = $script:PcagentDefaultListen
         FUNNEL_URL  = ''
@@ -79,6 +80,7 @@ function Get-PcagentConfig {
                 'INSTALL_DIR' { $cfg['INSTALL_DIR'] = $val }
                 'DATA_DIR'    { $cfg['DATA_DIR']    = $val }
                 'KEY_DIR'     { $cfg['KEY_DIR']     = $val }
+                'VM_KEYS_DIR' { $cfg['VM_KEYS_DIR'] = $val }
                 'KEY_FOLDER'  { $cfg['KEY_FOLDER']  = $val }
                 'LISTEN'      { $cfg['LISTEN']      = $val }
                 'FUNNEL_URL'  { $cfg['FUNNEL_URL']  = $val }
@@ -88,6 +90,7 @@ function Get-PcagentConfig {
         $cfg['INSTALL_DIR'] = Resolve-ScriptPath $cfg['INSTALL_DIR']
         $cfg['DATA_DIR']    = Resolve-ScriptPath $cfg['DATA_DIR']
         $cfg['KEY_DIR']     = Resolve-ScriptPath $cfg['KEY_DIR']
+        $cfg['VM_KEYS_DIR'] = Resolve-ScriptPath $cfg['VM_KEYS_DIR']
         $cfg['KEY_FOLDER']  = Resolve-ScriptPath $cfg['KEY_FOLDER']
     }
     else {
@@ -105,6 +108,7 @@ function Initialize-PcagentConfigFile {
         @('INSTALL_DIR', $root),
         @('DATA_DIR', (Join-Path $root 'data')),
         @('KEY_DIR', (Join-Path $root 'keys')),
+        @('VM_KEYS_DIR', (Join-Path $root 'vm-keys')),
         @('KEY_FOLDER', 'pcagent-keys'),
         @('LISTEN', $script:PcagentDefaultListen),
         @('FUNNEL_URL', '')
@@ -132,13 +136,13 @@ function Set-PcagentConfigFile {
         [void]$sb.AppendLine('# 相対パスは、このスクリプトのあるフォルダを基準にします。')
         [void]$sb.AppendLine('# 変更したあと pcagent-gui.ps1 を再起動してください。')
     }
-    $order = @('INSTALL_DIR', 'DATA_DIR', 'KEY_DIR', 'KEY_FOLDER', 'LISTEN', 'FUNNEL_URL')
+    $order = @('INSTALL_DIR', 'DATA_DIR', 'KEY_DIR', 'VM_KEYS_DIR', 'KEY_FOLDER', 'LISTEN', 'FUNNEL_URL')
     $root = Get-ScriptRoot
     foreach ($k in $order) {
         if ($Config.ContainsKey($k)) {
             $v = [string]$Config[$k]
             # スクリプトのフォルダ配下のパスは相対形で書く（フォルダごと移動しても動くため）
-            if ($k -in @('INSTALL_DIR', 'DATA_DIR', 'KEY_DIR') -and $v) {
+            if ($k -in @('INSTALL_DIR', 'DATA_DIR', 'KEY_DIR', 'VM_KEYS_DIR') -and $v) {
                 if ($v -eq $root) { $v = '.' }
                 elseif ($v.StartsWith($root + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
                     $v = $v.Substring($root.Length + 1)
@@ -228,13 +232,21 @@ function Read-KeyInfo {
 function Write-KeyInfo {
     param(
         [Parameter(Mandatory = $true)][string]$CredentialId,
-        [Parameter(Mandatory = $true)][string]$Expires
+        [Parameter(Mandatory = $true)][string]$Expires,
+        [hashtable]$Config = (Get-PcagentConfig)
     )
-    $dir = (Get-PcagentConfig)['KEY_DIR']
+    $dir = $Config['KEY_DIR']
     if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
-    $path = Get-KeyInfoPath
+    $path = Join-Path $dir 'key-info.txt'
     $text = "CREDENTIAL_ID=$CredentialId`nEXPIRES=$Expires`n"
-    [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
+    $temp = Join-Path $dir ('.key-info-' + [guid]::NewGuid().ToString('N'))
+    try {
+        [IO.File]::WriteAllText($temp, $text, (New-Object Text.UTF8Encoding($false)))
+        if ([IO.File]::Exists($path)) { [IO.File]::Replace($temp, $path, $null) }
+        else { [IO.File]::Move($temp, $path) }
+    } finally {
+        if ([IO.File]::Exists($temp)) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 # ---------------------------------------------------------------- サーバー状態
@@ -665,6 +677,8 @@ function Invoke-InitializePcagentInternal {
     $pcagent = Get-ExePath 'pcagent.exe'
     $pcctl   = Get-ExePath 'pcctl.exe'
 
+    try { Assert-PcagentVmLayout -Config $Config } catch { return [pscustomobject]@{ Ok = $false; Message = 'VM_KEYS_DIR の設定または既存の鍵フォルダを確認してください' } }
+
     # 1) admin init
     if (-not (Test-Path -LiteralPath $Config['DATA_DIR'])) {
         [void](New-Item -ItemType Directory -Path $Config['DATA_DIR'] -Force)
@@ -675,11 +689,10 @@ function Invoke-InitializePcagentInternal {
     }
 
     # 2) gen-key
-    $keyDir = $Config['KEY_DIR']
-    if (-not (Test-Path -LiteralPath $keyDir)) { [void](New-Item -ItemType Directory -Path $keyDir -Force) }
+    try { $keyDir = New-PcagentKeyStage -Config $Config } catch { return [pscustomobject]@{ Ok = $false; Message = '鍵の一時フォルダを作成できません。keys\.new / .old を確認してください' } }
     $r = Invoke-Captured -FilePath $pcctl -ArgumentList @('gen-key', '--out', $keyDir)
     if ($r.ExitCode -ne 0) {
-        return [pscustomobject]@{ Ok = $false; Message = "gen-key に失敗しました: $($r.Error)$($r.Output)" }
+        return [pscustomobject]@{ Ok = $false; Message = "gen-key に失敗しました（exit $($r.ExitCode)）" }
     }
     $credId = ''
     if ($r.Output -match 'credential_id after registration:\s*([A-Za-z0-9]+)') {
@@ -704,7 +717,7 @@ function Invoke-InitializePcagentInternal {
         '--expires',  "${Expires}T00:00:00Z"
     )
     if ($r.ExitCode -ne 0) {
-        return [pscustomobject]@{ Ok = $false; Message = "add-key に失敗しました: $($r.Error)$($r.Output)" }
+        return [pscustomobject]@{ Ok = $false; Message = "add-key に失敗しました（exit $($r.ExitCode)）" }
     }
     if (-not $credId -and $r.Output -match 'credential_id[^:]*:\s*([A-Za-z0-9]+)') {
         $credId = $Matches[1]
@@ -713,8 +726,9 @@ function Invoke-InitializePcagentInternal {
         return [pscustomobject]@{ Ok = $false; Message = 'credential_id を出力から取得できませんでした' }
     }
 
-    # 4) key-info.txt
-    Write-KeyInfo -CredentialId $credId -Expires $Expires
+    # 4) Publish all three files, then write management metadata.
+    try { Publish-PcagentVmKeys -Config $Config -Stage $keyDir -CredentialId $credId -Expires $Expires }
+    catch { return [pscustomobject]@{ Ok = $false; Message = 'VM 用鍵の配置に失敗しました。keys\.new とサーバーの鍵登録状態を確認してください' } }
 
     # 5) 案内メッセージ
     $keyFolder = $Config['KEY_FOLDER']
@@ -722,10 +736,137 @@ function Invoke-InitializePcagentInternal {
 初期設定が完了しました（鍵ID: $credId、期限 $Expires）。
 
 次の手順:
-1. client.key と token を $keyDir から Google Drive の鍵フォルダ（$keyFolder）にコピーしてください。
+1. $($Config['VM_KEYS_DIR']) の中身3点（client.key、client.pub、token）だけを Google Drive の鍵フォルダ（$keyFolder）にコピーしてください。
 2. 接続する側で /tmp/pcctl にコピーして pcctl で接続できます。
 "@
     return [pscustomobject]@{ Ok = $true; Message = $msg }
+}
+
+# VM handoff is a dedicated directory containing exactly the three files.
+# Keep it inside the protected installation directory, away from data,
+# management keys and the Drive destination. Never follow junctions.
+function Test-PcagentPathWithin {
+    param([string]$Path, [string]$Parent)
+    $p = [IO.Path]::GetFullPath($Path).TrimEnd('\','/')
+    $q = [IO.Path]::GetFullPath($Parent).TrimEnd('\','/')
+    return ($p -ieq $q -or $p.StartsWith($q + '\', [StringComparison]::OrdinalIgnoreCase))
+}
+
+function Assert-PcagentVmLayout {
+    param([hashtable]$Config)
+    $vm = $Config['VM_KEYS_DIR']
+    if (-not $vm -or -not (Test-PcagentPathWithin $vm $Config['INSTALL_DIR']) -or
+        (Test-PcagentPathWithin $Config['INSTALL_DIR'] $vm)) {
+        throw 'VM_KEYS_DIR must be a dedicated subdirectory of INSTALL_DIR.'
+    }
+    foreach ($name in @('KEY_DIR','DATA_DIR','KEY_FOLDER')) {
+        if ($Config[$name] -and ((Test-PcagentPathWithin $vm $Config[$name]) -or
+            (Test-PcagentPathWithin $Config[$name] $vm))) {
+            throw 'VM_KEYS_DIR must not overlap management, data or Drive directories.'
+        }
+    }
+    foreach ($dir in @($vm,$Config['KEY_DIR'])) {
+        $p = [IO.Path]::GetFullPath($dir)
+        while ($p) {
+            if (Test-Path -LiteralPath $p) {
+                $item = Get-Item -LiteralPath $p -Force
+                if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    throw 'Key directory or ancestor is not a normal directory.'
+                }
+            }
+            $p = [IO.Path]::GetDirectoryName($p)
+        }
+    }
+    if (Test-Path -LiteralPath $vm) {
+        $items = @(Get-ChildItem -LiteralPath $vm -Force)
+        if ($items.Count -ne 0 -and $items.Count -ne 3) { throw 'VM_KEYS_DIR contains an incomplete or unexpected bundle.' }
+        foreach ($item in $items) {
+            if ($item.PSIsContainer -or $item.Name -cnotin @('client.key','client.pub','token') -or
+                ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'VM_KEYS_DIR contains an unexpected entry.'
+            }
+        }
+    }
+    if (Test-Path -LiteralPath (Join-Path $Config['KEY_DIR'] '.old')) {
+        throw 'Previous key backup remains in KEY_DIR\.old; finish or inspect the previous rotation first.'
+    }
+}
+
+function New-PcagentKeyStage {
+    param([hashtable]$Config)
+    Assert-PcagentVmLayout -Config $Config
+    $stage = Join-Path $Config['KEY_DIR'] '.new'
+    if (Test-Path -LiteralPath $stage) { throw 'KEY_DIR\.new remains from a previous attempt; inspect it before retrying.' }
+    [void](New-Item -ItemType Directory -Path $stage -Force)
+    return $stage
+}
+
+function Publish-PcagentVmKeys {
+    param([hashtable]$Config, [string]$Stage, [string]$CredentialId, [string]$Expires)
+    Assert-PcagentVmLayout -Config $Config
+    $names = @('client.key','client.pub','token')
+    foreach ($name in $names) {
+        $file = Get-Item -LiteralPath (Join-Path $Stage $name) -Force
+        if ($file.PSIsContainer -or $file.Length -eq 0 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Generated key bundle is incomplete.'
+        }
+    }
+    $vm = [IO.Path]::GetFullPath($Config['VM_KEYS_DIR']).TrimEnd('\','/')
+    $parent = Split-Path -Parent $vm
+    $next = Join-Path $parent ('.vm-keys-next-' + [guid]::NewGuid().ToString('N'))
+    $previous = Join-Path $parent ('.vm-keys-previous-' + [guid]::NewGuid().ToString('N'))
+    $backup = Join-Path $Config['KEY_DIR'] '.old'
+    $backedUp = $false
+    $movedOld = $false
+    $published = $false
+    $committed = $false
+    try {
+        [void](New-Item -ItemType Directory -Path $next -Force)
+        foreach ($name in $names) {
+            Copy-Item -LiteralPath (Join-Path $Stage $name) -Destination (Join-Path $next $name) -ErrorAction Stop
+        }
+        if (Test-Path -LiteralPath $vm) {
+            if (@(Get-ChildItem -LiteralPath $vm -Force).Count -gt 0) {
+                [void](New-Item -ItemType Directory -Path $backup -ErrorAction Stop)
+                $backedUp = $true
+                foreach ($name in $names) {
+                    Copy-Item -LiteralPath (Join-Path $vm $name) -Destination (Join-Path $backup $name) -ErrorAction Stop
+                }
+            }
+            [IO.Directory]::Move($vm, $previous)
+            $movedOld = $true
+        }
+        # Same-parent rename publishes a complete bundle, not three individual
+        # overwrites. key-info changes only after the new bundle is present.
+        [IO.Directory]::Move($next, $vm)
+        $published = $true
+        Write-KeyInfo -CredentialId $CredentialId -Expires $Expires -Config $Config
+        $committed = $true
+    } finally {
+        if (-not $committed) {
+            if ($published) { [IO.Directory]::Move($vm, $next) }
+            if ($movedOld) { [IO.Directory]::Move($previous, $vm) }
+            if ($backedUp) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+        if (Test-Path -LiteralPath $next) { Remove-Item -LiteralPath $next -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($committed -and $movedOld) { Remove-Item -LiteralPath $previous -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    if ($committed) { Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+function Clear-PcagentVmKeyBackup {
+    param([hashtable]$Config)
+    $backup = Join-Path $Config['KEY_DIR'] '.old'
+    if (-not (Test-Path -LiteralPath $backup)) { return }
+    $item = Get-Item -LiteralPath $backup -Force
+    if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Invalid key backup directory.'
+    }
+    foreach ($name in @('client.key','client.pub','token')) {
+        $path = Join-Path $backup $name
+        if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force -ErrorAction Stop }
+    }
+    if (@(Get-ChildItem -LiteralPath $backup -Force).Count -eq 0) { Remove-Item -LiteralPath $backup -Force -ErrorAction Stop }
 }
 
 # ---------------------------------------------------------------- 鍵更新フロー
@@ -758,19 +899,14 @@ function Update-PcagentKey {
     $old = Read-KeyInfo
     $oldId = $old['CREDENTIAL_ID']
 
-    $keyDir = $cfg['KEY_DIR']
-    $tmpDir = Join-Path $keyDir '.new'
-    if (-not (Test-Path -LiteralPath $tmpDir)) { [void](New-Item -ItemType Directory -Path $tmpDir -Force) }
-    else {
-        # 前回の残骸を消す
-        Get-ChildItem -LiteralPath $tmpDir -Force -ErrorAction SilentlyContinue | Remove-Item -Force -Recurse -ErrorAction SilentlyContinue
-    }
+    if (-not $oldId) { return [pscustomobject]@{ Ok = $false; Message = '現在の鍵 ID が見つかりません' } }
 
     try {
+        $tmpDir = New-PcagentKeyStage -Config $cfg
         # 手順2: gen-key を一時フォルダへ
         $r = Invoke-Captured -FilePath $pcctl -ArgumentList @('gen-key', '--out', $tmpDir)
         if ($r.ExitCode -ne 0) {
-            return [pscustomobject]@{ Ok = $false; Message = "新しい鍵の生成に失敗しました: $($r.Error)$($r.Output)" }
+            return [pscustomobject]@{ Ok = $false; Message = "新しい鍵の生成に失敗しました（exit $($r.ExitCode)）" }
         }
         $newId = ''
         if ($r.Output -match 'credential_id after registration:\s*([A-Za-z0-9]+)') { $newId = $Matches[1] }
@@ -784,7 +920,7 @@ function Update-PcagentKey {
             '--expires',  "$NewExpiresDate" + 'T00:00:00Z'
         )
         if ($r.ExitCode -ne 0) {
-            return [pscustomobject]@{ Ok = $false; Message = "新しい鍵の登録に失敗しました: $($r.Error)$($r.Output)" }
+            return [pscustomobject]@{ Ok = $false; Message = "新しい鍵の登録に失敗しました（exit $($r.ExitCode)）" }
         }
         if (-not $newId -and $r.Output -match 'credential_id[^:]*:\s*([A-Za-z0-9]+)') { $newId = $Matches[1] }
         $addId = ''
@@ -807,29 +943,14 @@ function Update-PcagentKey {
             }
         }
 
-        # 手順5: 新しい client.key / token を KEY_DIR へ。古いものは .old へ退避
-        foreach ($name in @('client.key', 'token')) {
-            $src = Join-Path $tmpDir $name
-            if (-not (Test-Path -LiteralPath $src)) {
-                return [pscustomobject]@{ Ok = $false; Message = "一時フォルダに $name がありません。古い鍵はそのままです" }
-            }
-        }
-        foreach ($name in @('client.key', 'token')) {
-            $dst = Join-Path $keyDir $name
-            if (Test-Path -LiteralPath $dst) {
-                Move-Item -LiteralPath $dst -Destination ($dst + '.old') -Force
-            }
-            Copy-Item -LiteralPath (Join-Path $tmpDir $name) -Destination $dst -Force
-        }
-        Write-KeyInfo -CredentialId $newId -Expires $NewExpiresDate
-
-        # 一時フォルダを片付ける（中身は KEY_DIR にコピー済み）
-        Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        # 手順5: 検証済みの3点を VM_KEYS_DIR へ公開。管理情報は KEY_DIR。
+        Publish-PcagentVmKeys -Config $cfg -Stage $tmpDir -CredentialId $newId -Expires $NewExpiresDate
 
         # 手順6: 画面表示用の文言
         $driveMsg = @"
-新しい鍵を Drive のフォルダ $($cfg['KEY_FOLDER']) にコピーしてください。
-コピー先: $($cfg['KEY_FOLDER'])\client.key、token
+コピー元: $($cfg['VM_KEYS_DIR'])
+このフォルダの中身3点（client.key、client.pub、token）だけを Drive のフォルダ $($cfg['KEY_FOLDER']) にコピーしてください。
+keys フォルダや key-info.txt はコピー不要です。
 
 「コピー完了・古い鍵を失効」ボタンで、古い鍵（$oldId）を失効できます。
 "@
@@ -929,7 +1050,7 @@ function Test-PcagentDriveKey {
 function Test-PcagentRotationTarget {
     param([hashtable]$Config, [hashtable]$RotationConfig)
     if (-not $Config -or -not $RotationConfig) { return $false }
-    foreach ($name in @('DATA_DIR','KEY_DIR','LISTEN')) {
+    foreach ($name in @('DATA_DIR','KEY_DIR','VM_KEYS_DIR','LISTEN')) {
         if (-not $Config[$name] -or $Config[$name] -ne $RotationConfig[$name]) { return $false }
     }
     return $true
@@ -946,7 +1067,12 @@ function Revoke-PcagentOldKey {
         return [pscustomobject]@{ Ok = $false; Message = '失効対象の鍵 ID または登録時の設定が一致しません' }
     }
     $r = Invoke-Captured -FilePath (Get-ExePath 'pcagent.exe') -ArgumentList @('admin', 'revoke', '--data-dir', $Config['DATA_DIR'], $OldKeyId)
-    return [pscustomobject]@{ Ok = ($r.ExitCode -eq 0); Message = "旧鍵の失効処理（exit $($r.ExitCode)）" }
+    $message = "旧鍵の失効処理（exit $($r.ExitCode)）"
+    if ($r.ExitCode -eq 0) {
+        try { Clear-PcagentVmKeyBackup -Config $Config }
+        catch { $message += ' / 退避ファイルの削除に失敗しました（KEY_DIR\.old を確認）' }
+    }
+    return [pscustomobject]@{ Ok = ($r.ExitCode -eq 0); Message = $message }
 }
 
 # ---------------------------------------------------------------- AI への引き継ぎ文言
@@ -968,7 +1094,7 @@ function Get-HandoffText {
         '自宅PCに接続してください。',
         "URL: $url",
         "鍵ID: $($info['CREDENTIAL_ID'])（期限 $($info['EXPIRES'])）",
-        "鍵とトークンは Google Drive の「$folderName」フォルダにあります。/tmp/pcctl にコピーして、pcctl で接続してください。"
+        "VM 用の鍵一式（client.key、client.pub、token）は Google Drive の「$folderName」フォルダにあります。PC で更新した場合は vm-keys（VM_KEYS_DIR）の中身3点だけを Drive へコピーします。VM では Drive から /tmp/pcctl にコピーして、pcctl で接続してください。"
     )
     return ($lines -join "`r`n")
 }
