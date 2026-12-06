@@ -1,4 +1,4 @@
-pcagent GUI — 使い方
+﻿pcagent GUI — 使い方
 ================================
 
 このフォルダの構成
@@ -9,7 +9,8 @@ pcagent GUI — 使い方
   pcagent.ico                         ウィンドウアイコン（無くても動きます）
   pcagent.exe / pcctl.exe             本体（このフォルダに置く必要があります）
   data\                               データフォルダ（自動生成）
-  keys\                               鍵フォルダ（自動生成）
+  keys\                               管理用（key-info.txt、更新時の .new / .old）
+  vm-keys\                            VM 配布用の3ファイル（初回・次回の鍵更新で生成）
 
 はじめに（新しいマシンでの手順）
   1. このフォルダを wherever に置けばよい（zip のまま解くだけで OK）。
@@ -17,7 +18,7 @@ pcagent GUI — 使い方
   2. pcagent-gui.cmd をダブルクリック。
   3. 初回は自動で初期設定が実行されます
      （データ作成 → 鍵の生成 → 鍵の登録、期限は今日+1年）。
-  4. 画面の手順に従い、keys フォルダの client.key と token を
+  4. 画面の手順に従い、vm-keys フォルダの中身3点（client.key、client.pub、token）だけを
      Google Drive の鍵フォルダ（例: G:\マイドライブ\pcagent-keys）へコピー。
   5. 接続する側で /tmp/pcctl にコピーして pcctl で接続。
 
@@ -29,8 +30,10 @@ pcagent GUI — 使い方
     IP は端末識別子ではなく、表示はオンライン状態を保証しません。認証拒否等の記録は監査ログに残ります。
   ・「鍵を更新」… 期限を変えて新しい鍵を作成・登録。成功したら
     「コピー完了・古い鍵を失効」が使えるようになります。
-    古い鍵の失効前に、新しい client.key / token を Drive にコピー
-    してください（画面に案内が出ます）。
+    古い鍵の失効前に、vm-keys の中身3点（client.key、client.pub、token）だけを
+    Drive にコピーしてください（keys や key-info.txt はコピー不要）。
+    以前の vm-keys 一式があれば keys\.old に退避し、旧鍵の失効後に削除します。
+    鍵生成・登録に失敗した場合は keys\.new を残すことがあります。内容を確認してから再試行してください。
   ・「設定」… 鍵フォルダ（KEY_FOLDER）の場所を変えられます。
 
 コンソールで鍵を更新したい場合
@@ -42,10 +45,17 @@ pcagent GUI — 使い方
   KEY=VALUE 形式。相対パスはスクリプトのフォルダ基準。
     INSTALL_DIR  インストール先（serve の --install-dir）
     DATA_DIR     データフォルダ（既定: .\data）
-    KEY_DIR      鍵フォルダ（既定: .\keys）
+    KEY_DIR      管理用フォルダ（既定: .\keys）
+    VM_KEYS_DIR  VM 配布用フォルダ（既定: .\vm-keys、INSTALL_DIR 内の独立したフォルダ）
     KEY_FOLDER   Drive 側の鍵フォルダ（表示と案内にのみ使用）
     LISTEN       リッスン先（既定: 127.0.0.1:18787）
     FUNNEL_URL   公開 URL（空なら Tailscale のマシン名から自動生成）
+
+既存環境の更新
+  ・既存の key-info.txt と Drive の鍵はそのまま使えます。VM_KEYS_DIR が未設定の旧設定も読み込めます。
+  ・フォルダは初回設定または次回の鍵更新まで作成されません。既存の鍵を移動・失効しません。
+  ・旧版で keys に残った鍵ファイルは自動移動・削除しません。確認のうえ管理してください。
+  ・vm-keys は秘密鍵・トークンを含むため、非共有の保護されたフォルダで管理し、公開・ログ出力しないでください。
 
 困ったとき
   ・GUI が起動しない: powershell -ExecutionPolicy Bypass -File

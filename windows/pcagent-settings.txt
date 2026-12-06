@@ -1,9 +1,10 @@
-# pcagent 設定ファイル（1行に1項目: KEY=VALUE、# でコメント）
+﻿# pcagent 設定ファイル（1行に1項目: KEY=VALUE、# でコメント）
 # 相対パスは、このスクリプトのあるフォルダを基準にします。
 # 変更したあと pcagent-gui.ps1 を再起動してください。
 INSTALL_DIR=.
 DATA_DIR=data
 KEY_DIR=keys
+VM_KEYS_DIR=vm-keys
 KEY_FOLDER=pcagent-keys
 LISTEN=127.0.0.1:18787
 FUNNEL_URL=
