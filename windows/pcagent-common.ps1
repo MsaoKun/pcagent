@@ -152,22 +152,27 @@ function Set-PcagentConfigFile {
 
 # ---------------------------------------------------------------- 実行ヘルパー
 # 隠しウィンドウで実行して Output を受け取る。ExitCode / Output / Error を返す。
+# Quote Windows native arguments without using .NET Core ArgumentList.
+function Join-NativeArguments {
+    param([string[]]$ArgumentList)
+    $quoted = foreach ($a in $ArgumentList) {
+        if ($a.Length -eq 0 -or $a -match '[\s"]') {
+            '"' + (($a -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
+        } else { $a }
+    }
+    return ($quoted -join ' ')
+}
+
 function Invoke-Captured {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
         [string[]]$ArgumentList = @(),
-        [string]$WorkingDirectory = $null
+        [string]$WorkingDirectory = $null,
+        [int]$TimeoutMs = 15000
     )
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $FilePath
-    if ($ArgumentList) {
-        # .NET Framework（PowerShell 5.1）には ProcessStartInfo.ArgumentList が無いため、
-        # Arguments 文字列を組み立てる（空白・引用符を含む引数はダブルクォートで囲む）
-        $quoted = foreach ($a in $ArgumentList) {
-            if ($a -match '[\s"]') { '"' + ($a -replace '"', '\"') + '"' } else { $a }
-        }
-        $psi.Arguments = ($quoted -join ' ')
-    }
+    $psi.Arguments = Join-NativeArguments $ArgumentList
     if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
@@ -175,15 +180,19 @@ function Invoke-Captured {
     $psi.CreateNoWindow = $true
     $p = New-Object System.Diagnostics.Process
     $p.StartInfo = $psi
-    [void]$p.Start()
-    $stdout = $p.StandardOutput.ReadToEnd()
-    $stderr = $p.StandardError.ReadToEnd()
-    $p.WaitForExit()
-    return [pscustomobject]@{
-        ExitCode = $p.ExitCode
-        Output   = $stdout
-        Error    = $stderr
-    }
+    try {
+        [void]$p.Start()
+        $stdout = $p.StandardOutput.ReadToEndAsync()
+        $stderr = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit($TimeoutMs)) {
+            try { $p.Kill() } catch { }
+            return [pscustomobject]@{ ExitCode = -1; Output = ''; Error = 'command timed out' }
+        }
+        if (-not $stdout.Wait(1000) -or -not $stderr.Wait(1000)) {
+            return [pscustomobject]@{ ExitCode = -1; Output = ''; Error = 'output collection timed out' }
+        }
+        return [pscustomobject]@{ ExitCode = $p.ExitCode; Output = $stdout.Result; Error = $stderr.Result }
+    } finally { $p.Dispose() }
 }
 
 function Get-ExePath {
@@ -225,149 +234,235 @@ function Write-KeyInfo {
 }
 
 # ---------------------------------------------------------------- サーバー状態
-function Get-PcagentProcessRunning {
-    $procs = @(Get-Process -Name 'pcagent' -ErrorAction SilentlyContinue)
-    return ($procs.Count -gt 0)
+# Only the installed executable's serve instance is eligible for kill.
+# An inaccessible matching process is unknown, not evidence that it stopped.
+function Get-PcagentProcessState {
+    $target = [System.IO.Path]::GetFullPath((Get-ExePath 'pcagent.exe'))
+    $ids = @()
+    $unknown = $false
+    try {
+        $all = @(Get-CimInstance Win32_Process -Filter "Name='pcagent.exe'" -OperationTimeoutSec 3 -ErrorAction Stop)
+        foreach ($p in $all) {
+            if (-not $p.ExecutablePath -or -not $p.CommandLine) { $unknown = $true; continue }
+            if ($p.ExecutablePath -ieq $target -and $p.CommandLine -match '(?i)\s"?serve"?(?:\s|$)') {
+                $ids += [int]$p.ProcessId
+            }
+        }
+    } catch { $unknown = $true }
+    return [pscustomobject]@{ Ids = @($ids); Unknown = $unknown }
 }
 
-# ローカルのサーバーが HTTP に応答するか（認証なしで 401 等の応答が返れば起動中とみなす）。
-# 鍵ファイルが無くても判定できるため、状態表示と起動確認はこれを使う。
+function Get-PcagentProcessRunning {
+    $p = Get-PcagentProcessState
+    return ($p.Ids.Count -gt 0 -or $p.Unknown)
+}
+
+# Independent listening-port check (not merely HTTP failure).
+function Get-PcagentPortState {
+    param([string]$Listen)
+    try {
+        $uri = [uri]("http://$Listen/")
+        $listeners = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+        foreach ($ep in $listeners) {
+            if ($ep.Port -eq $uri.Port) { return 'open' }
+        }
+        return 'closed'
+    } catch { return 'unknown' }
+}
+
 function Test-PcagentHttpAlive {
     param([string]$Listen = '127.0.0.1:18787')
+    $resp = $null
     try {
         $req = [System.Net.WebRequest]::Create("http://$Listen/v1/status")
         $req.Method = 'POST'
+        $req.Proxy = $null
+        $req.AllowAutoRedirect = $false
         $req.ContentType = 'application/json'
-        $req.Timeout = 3000
+        $req.Timeout = 1500
+        $req.ReadWriteTimeout = 1500
         $bytes = [System.Text.Encoding]::UTF8.GetBytes('{}')
         $req.ContentLength = $bytes.Length
         $stream = $req.GetRequestStream()
-        $stream.Write($bytes, 0, $bytes.Length)
-        $stream.Close()
+        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Close() }
+        try { $resp = $req.GetResponse() }
+        catch [System.Net.WebException] { $resp = $_.Exception.Response }
+        if (-not $resp -or [int]$resp.StatusCode -ne 401) { return $false }
+        $reader = New-Object System.IO.StreamReader($resp.GetResponseStream())
         try {
-            $resp = $req.GetResponse()
-            $resp.Close()
-            return $true
-        } catch [System.Net.WebException] {
-            if ($_.Exception.Response) { return $true }
-            return $false
-        }
+            $buf = New-Object char[] 2048
+            $n = $reader.ReadBlock($buf, 0, $buf.Length)
+            $body = -join $buf[0..([Math]::Max(0, $n - 1))]
+            return (($body | ConvertFrom-Json).code -eq 'missing_auth')
+        } finally { $reader.Dispose() }
     } catch { return $false }
+    finally { if ($resp) { $resp.Close() } }
 }
 
 function Test-PcagentLocalStatus {
-    $cfg = Get-PcagentConfig
-    return (Test-PcagentHttpAlive -Listen $cfg['LISTEN'])
+    return (Test-PcagentHttpAlive -Listen (Get-PcagentConfig)['LISTEN'])
 }
 
 function Get-PcagentServerRunning {
-    # 起動中 = pcagent.exe プロセスが存在し、ローカルの status 呼び出しが成功
     return ((Get-PcagentProcessRunning) -and (Test-PcagentLocalStatus))
 }
 
-# tailscale funnel status を読む。成功すると 'on' / 'off'、失敗すると 'unknown'
-function Get-TailscaleFunnelState {
-    $ts = (Get-Command tailscale -ErrorAction SilentlyContinue)
-    if (-not $ts) { return 'unknown' }
+# Parse the actual ServeConfig schema. Other applications on port 443 must
+# not be overwritten or disabled. Empty config is a verified off state.
+function Convert-FunnelState {
+    param([string]$Json, [string]$Listen)
     try {
-        $out = (& tailscale funnel status 2>$null | Out-String)
-        if ($LASTEXITCODE -ne 0) { return 'unknown' }
+        $obj = ConvertFrom-Json -InputObject $Json -ErrorAction Stop
+        if ($null -eq $obj) { return 'off' }
+        if ($obj -isnot [pscustomobject]) { return 'unknown' }
+        $expected = "http://$Listen".TrimEnd('/')
+        $public = @()
+        if ($obj.AllowFunnel) {
+            $public = @($obj.AllowFunnel.PSObject.Properties | Where-Object { $_.Name -match ':443$' -and $_.Value -eq $true })
+        }
+        $web443 = @()
+        if ($obj.Web) { $web443 = @($obj.Web.PSObject.Properties | Where-Object { $_.Name -match ':443$' }) }
+        # 443 is reserved for pcagent only if its root proxy is the sole handler.
+        foreach ($w in $web443) {
+            $handlers = @($w.Value.Handlers.PSObject.Properties)
+            if ($handlers.Count -ne 1 -or $handlers[0].Name -ne '/' -or ([string]$handlers[0].Value.Proxy).TrimEnd('/') -ne $expected) { return 'occupied' }
+        }
+        if ($obj.TCP -and $obj.TCP.PSObject.Properties['443'] -and $web443.Count -eq 0) { return 'occupied' }
+        if ($public.Count -eq 0) { return 'off' }
+        foreach ($p in $public) {
+            if (-not ($web443 | Where-Object { $_.Name -eq $p.Name })) { return 'occupied' }
+        }
+        return 'on'
     } catch { return 'unknown' }
-    if ($out -match '(?im)^\s*(?:is|:\s*)?off\b') { return 'off' }
-    if ($out -match '(?im)no serve config') { return 'off' }
-    if ($out -match '(?im)\b(on|enabled|running|serving)\b') { return 'on' }
-    return 'unknown'
 }
 
-# tailscale status --json の Self.DNSName から https://<dns>/ を作る。
-# 取れなければ空文字。
+function Get-TailscaleFunnelState {
+    $ts = Get-Command tailscale.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $ts) { return 'unknown' }
+    try {
+        $listen = (Get-PcagentConfig)['LISTEN']
+        $r = Invoke-Captured -FilePath $ts.Source -ArgumentList @('funnel','status','--json') -TimeoutMs 4000
+        if ($r.ExitCode -eq 0) {
+            $state = Convert-FunnelState -Json $r.Output -Listen $listen
+            if ($state -ne 'unknown') { return $state }
+        }
+        # Compatibility fallback: no configuration, or an unambiguous single
+        # public root route to this listener. Otherwise fail closed.
+        $r = Invoke-Captured -FilePath $ts.Source -ArgumentList @('funnel','status') -TimeoutMs 4000
+        if ($r.ExitCode -ne 0) { return 'unknown' }
+        if ($r.Output -match '(?im)^\s*No serve config\s*$') { return 'off' }
+        if ($r.Output -match '(?im)^\s*(?:is\s+|:\s*)?off\s*$') { return 'off' }
+        $routes = @($r.Output -split '\r?\n' | Where-Object { $_ -match '(?i)\bproxy\b' })
+        if ($r.Output -match '(?im)\bFunnel\s+on\b' -and $routes.Count -eq 1 -and $routes[0] -match ('(?i)http://' + [regex]::Escape($listen) + '/?\s*$')) { return 'on' }
+        return 'unknown'
+    } catch { return 'unknown' }
+}
+
 function Get-FunnelUrl {
     $cfg = Get-PcagentConfig
     if ($cfg['FUNNEL_URL']) { return $cfg['FUNNEL_URL'] }
-    $ts = (Get-Command tailscale -ErrorAction SilentlyContinue)
+    $ts = Get-Command tailscale.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $ts) { return '' }
     try {
-        $json = (& tailscale status --json 2>$null | Out-String)
-        if ($LASTEXITCODE -ne 0) { return '' }
-        $obj = $json | ConvertFrom-Json
-        $dns = ''
-        if ($obj.PSObject.Properties['Self']) { $dns = [string]$obj.Self.DNSName }
-        $dns = $dns.TrimEnd('.')
-        if (-not $dns) { return '' }
-        return "https://$dns/"
-    } catch { return '' }
+        $r = Invoke-Captured -FilePath $ts.Source -ArgumentList @('status','--json') -TimeoutMs 4000
+        if ($r.ExitCode -ne 0) { return '' }
+        $obj = $r.Output | ConvertFrom-Json
+        $dns = ([string]$obj.Self.DNSName).TrimEnd('.')
+        if ($dns) { return "https://$dns/" }
+    } catch { }
+    return ''
 }
 
-# ---------------------------------------------------------------- サーバー起動・停止
+function Get-PcagentRuntimeState {
+    $cfg = Get-PcagentConfig
+    $p = Get-PcagentProcessState
+    $port = Get-PcagentPortState -Listen $cfg['LISTEN']
+    $alive = $port -eq 'open' -and (Test-PcagentHttpAlive -Listen $cfg['LISTEN'])
+    $stopped = -not $p.Unknown -and $p.Ids.Count -eq 0 -and $port -eq 'closed'
+    $running = $alive -and $p.Ids.Count -gt 0
+    return [pscustomobject]@{
+        ProcessIds = @($p.Ids); ProcessUnknown = $p.Unknown
+        Port = $port; Alive = $alive; Stopped = $stopped; Running = $running
+    }
+}
+
+function Get-PcagentSnapshot {
+    $state = Get-PcagentRuntimeState
+    return [pscustomobject]@{
+        Runtime = $state; Funnel = (Get-TailscaleFunnelState)
+        Url = (Get-FunnelUrl); Connections = @(Get-PcagentConnections)
+    }
+}
+
+function Wait-PcagentRuntime {
+    param([bool]$WantRunning, [int]$Seconds = 20)
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        $state = Get-PcagentRuntimeState
+        if (($WantRunning -and $state.Running) -or (-not $WantRunning -and $state.Stopped)) { return $state }
+        Start-Sleep -Milliseconds 300
+    } while ([DateTime]::UtcNow -lt $deadline)
+    return $state
+}
+
 function Start-PcagentServer {
-    # 戻り値: [pscustomobject]@{ Ok; Message }
     $cfg = Get-PcagentConfig
     $pcagent = Get-ExePath 'pcagent.exe'
-    $pcctl   = Get-ExePath 'pcctl.exe'
-    if (-not (Test-Path -LiteralPath $pcagent)) {
-        return [pscustomobject]@{ Ok = $false; Message = "pcagent.exe が見つかりません: $pcagent" }
+    $state = Get-PcagentRuntimeState
+    $funnel = Get-TailscaleFunnelState
+    if ($funnel -in @('unknown','occupied')) { return [pscustomobject]@{ Ok = $false; Message = 'Funnel 443 の状態が不明、または他用途で使用中です' } }
+    if (-not $state.Running) {
+        if (-not $state.Stopped) { return [pscustomobject]@{ Ok = $false; Message = '既存プロセス・ポートの状態を確認してください' } }
+        if (-not (Test-Path -LiteralPath $pcagent)) { return [pscustomobject]@{ Ok = $false; Message = 'pcagent.exe が見つかりません' } }
+        $serveArgs = @('serve','--data-dir',$cfg['DATA_DIR'],'--listen',$cfg['LISTEN'],'--install-dir',$cfg['INSTALL_DIR'],'--timeout','300','--max-jobs','4')
+        try { Start-Process -FilePath $pcagent -ArgumentList (Join-NativeArguments $serveArgs) -WorkingDirectory (Get-ScriptRoot) -WindowStyle Hidden }
+        catch { return [pscustomobject]@{ Ok = $false; Message = 'pcagent.exe を起動できませんでした' } }
+        $state = Wait-PcagentRuntime -WantRunning $true
+        if (-not $state.Running) { return [pscustomobject]@{ Ok = $false; Message = '起動確認に失敗（プロセスまたは HTTP 応答なし）' } }
     }
-    if (-not (Test-Path -LiteralPath $cfg['DATA_DIR'])) {
-        [void](New-Item -ItemType Directory -Path $cfg['DATA_DIR'] -Force)
-    }
-
-    # 1) Funnel を開く（失敗してもサーバーは起動試行する）
-    $ts = (Get-Command tailscale -ErrorAction SilentlyContinue)
-    if ($ts) {
-        try {
-            & tailscale funnel --https=443 --bg $cfg['LISTEN'] 2>&1 | Out-Null
-        } catch {
-            # Funnel の失敗は致命ではない。続行して警告として返す
+    if ($funnel -ne 'on') {
+        $ts = Get-Command tailscale.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $ts) { return [pscustomobject]@{ Ok = $false; Message = 'サーバー起動済み、tailscale.exe がありません' } }
+        $r = Invoke-Captured -FilePath $ts.Source -ArgumentList @('funnel','--https=443','--bg',$cfg['LISTEN'])
+        if ($r.ExitCode -ne 0 -or (Get-TailscaleFunnelState) -ne 'on') {
+            return [pscustomobject]@{ Ok = $false; Message = "サーバー起動済み、Funnel 公開確認失敗（終了コード $($r.ExitCode)）" }
         }
     }
-
-    # 2) pcagent.exe を隠しウィンドウで起動
-    $serveArgs = @(
-        'serve',
-        '--data-dir',  $cfg['DATA_DIR'],
-        '--listen',    $cfg['LISTEN'],
-        '--install-dir', $cfg['INSTALL_DIR'],
-        '--timeout',   '300',
-        '--max-jobs',  '4'
-    )
-    try {
-        Start-Process -FilePath $pcagent -ArgumentList $serveArgs -WindowStyle Hidden
-    } catch {
-        return [pscustomobject]@{ Ok = $false; Message = "pcagent.exe の起動に失敗しました: $($_.Exception.Message)" }
-    }
-
-    # 3) HTTP で疎通確認（最大10秒ほど待つ。認証は不要で、応答が返れば起動中）
-    $ok = $false
-    for ($i = 0; $i -lt 10; $i++) {
-        Start-Sleep -Seconds 1
-        if (Test-PcagentHttpAlive -Listen $cfg['LISTEN']) { $ok = $true; break }
-    }
-    if ($ok) {
-        return [pscustomobject]@{ Ok = $true; Message = 'サーバーを起動しました（接続確認 OK）' }
-    }
-    return [pscustomobject]@{ Ok = $true; Message = 'サーバーを起動しました（接続確認は取れていません。少し待ってから確認してください）' }
+    return [pscustomobject]@{ Ok = $true; Message = 'サーバー起動・Funnel 公開設定を確認しました' }
 }
 
 function Stop-PcagentServer {
     $msgs = @()
-    try {
-        $out = (& taskkill /IM pcagent.exe /F 2>&1 | Out-String)
-        if ($LASTEXITCODE -ne 0) { $msgs += 'pcagent.exe の停止: 実行されていません（動いていない可能性）' }
-    } catch {
-        $msgs += "pcagent.exe の停止に失敗: $($_.Exception.Message)"
-    }
-    $ts = (Get-Command tailscale -ErrorAction SilentlyContinue)
-    if ($ts) {
+    $ok = $true
+    # Cut off the public entry first; attempt local shutdown even if this fails.
+    $fs = Get-TailscaleFunnelState
+    if ($fs -eq 'on') {
+        $ts = Get-Command tailscale.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         try {
-            & tailscale funnel --https=443 off 2>&1 | Out-Null
-            $msgs += 'Funnel をオフにしました'
-        } catch {
-            $msgs += "Funnel のオフに失敗: $($_.Exception.Message)"
-        }
-    } else {
-        $msgs += 'tailscale が見つからないため Funnel の停止をスキップしました'
+            if (-not $ts) { throw 'tailscale unavailable' }
+            $r = Invoke-Captured -FilePath $ts.Source -ArgumentList @('funnel','--https=443','off')
+            if ($r.ExitCode -ne 0) { $ok = $false; $msgs += "Funnel 停止コマンド失敗（終了コード $($r.ExitCode)）" }
+        } catch { $ok = $false; $msgs += 'Funnel 停止コマンドを実行できませんでした' }
+    } elseif ($fs -in @('unknown','occupied')) {
+        $ok = $false
+        $msgs += 'Funnel 443 の状態不明または他用途のため変更しません'
     }
-    return [pscustomobject]@{ Ok = $true; Message = ($msgs -join ' / ') }
+    $p = Get-PcagentProcessState
+    foreach ($id in $p.Ids) {
+        try {
+            $r = Invoke-Captured -FilePath "$env:SystemRoot\System32\taskkill.exe" -ArgumentList @('/PID',[string]$id,'/T','/F')
+            if ($r.ExitCode -ne 0) { $ok = $false; $msgs += "taskkill PID $id 失敗（終了コード $($r.ExitCode)）" }
+        } catch { $ok = $false; $msgs += "PID $id の停止要求失敗" }
+    }
+    $state = Wait-PcagentRuntime -WantRunning $false
+    $fs = Get-TailscaleFunnelState
+    if (-not $state.Stopped) {
+        $ok = $false
+        $msgs += "停止未確認：プロセス=$($state.ProcessIds -join ',')、不明=$($state.ProcessUnknown)、ポート=$($state.Port)"
+    } else { $msgs += 'サーバーの停止・待受ポート閉鎖を確認しました' }
+    if ($fs -eq 'off') { $msgs += 'Funnel 公開解除設定を確認しました' }
+    else { $ok = $false; $msgs += "Funnel 停止未確認（$fs）" }
+    return [pscustomobject]@{ Ok = $ok; Message = ($msgs -join ' / ') }
 }
 
 # ---------------------------------------------------------------- 接続履歴（監査ログ）

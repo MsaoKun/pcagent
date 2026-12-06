@@ -59,6 +59,11 @@ type Server struct {
 	cancels  sync.Map // jobID -> context.CancelFunc (running exec jobs)
 	active   int64
 	activeMu sync.Mutex
+	lifecycleMu sync.Mutex
+	stopping bool
+	jobContext context.Context
+	cancelJobs context.CancelFunc
+	jobWG sync.WaitGroup
 }
 
 // New validates config and prepares the server.
@@ -83,12 +88,35 @@ func New(cfg Config) (*Server, error) {
 	if n > 0 {
 		fmt.Fprintf(os.Stderr, "[pcagent] %d unfinished job(s) marked unknown after restart; they are never auto-reexecuted\n", n)
 	}
+	jobContext, cancelJobs := context.WithCancel(context.Background())
 	return &Server{
+		jobContext: jobContext,
+		cancelJobs: cancelJobs,
 		cfg:   cfg,
 		store: st,
 		start: time.Now(),
 		sem:   make(chan struct{}, cfg.MaxConcurrent),
 	}, nil
+}
+
+// BeginShutdown prevents new jobs and cancels queued and running jobs.
+func (s *Server) BeginShutdown() {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	s.stopping = true
+	s.cancelJobs()
+}
+
+// WaitJobs is called only after BeginShutdown, so no further Add can race Wait.
+func (s *Server) WaitJobs(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() { s.jobWG.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Store exposes the underlying store (for admin commands).
@@ -195,6 +223,13 @@ func (s *Server) audit(e auditEntry) {
 
 func (s *Server) wrap(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		s.lifecycleMu.Lock()
+		stopping := s.stopping
+		s.lifecycleMu.Unlock()
+		if stopping {
+			s.writeErr(w, r, http.StatusServiceUnavailable, "server stopping", "server_stopping")
+			return
+		}
 		keyID := r.Header.Get("X-Key-Id")
 		// Compute the client IP once per request and carry it in the context so
 		// every audit call (reject, accepted, and async job audits) records it.
@@ -578,6 +613,12 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	// Atomic reservation: same job ID + same content returns the existing job;
 	// same job ID + different content is rejected (409). The reservation is a
 	// single locked insert, so concurrent submissions cannot double-run.
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.stopping {
+		s.writeErr(w, r, http.StatusServiceUnavailable, "server stopping", "server_stopping")
+		return
+	}
 	fresh, err := s.store.ReserveJob(job)
 	if err != nil {
 		s.writeErr(w, r, http.StatusInternalServerError, "store error", "store_error")
@@ -598,7 +639,15 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Carry the client address into the job so async audit entries record it.
-	go s.runJob(job, timeout, clientAddrFromCtx(r.Context()))
+	jobCtx, cancel := context.WithCancel(s.jobContext)
+	s.cancels.Store(job.JobID, cancel)
+	s.jobWG.Add(1)
+	go func() {
+		defer s.jobWG.Done()
+		defer cancel()
+		defer s.cancels.Delete(job.JobID)
+		s.runJob(jobCtx, job, timeout, clientAddrFromCtx(r.Context()))
+	}()
 	writeJSON(w, http.StatusAccepted, proto.JobResponse{Job: job})
 }
 
@@ -611,10 +660,18 @@ func clientAddrFromCtx(ctx context.Context) clientAddr {
 	return clientAddr{}
 }
 
-func (s *Server) runJob(job proto.Job, timeout time.Duration, ca clientAddr) {
-	// Concurrency gate (blocks this detached goroutine, not the HTTP handler).
-	s.sem <- struct{}{}
+func (s *Server) runJob(jobCtx context.Context, job proto.Job, timeout time.Duration, ca clientAddr) {
+	select {
+	case s.sem <- struct{}{}:
+	case <-jobCtx.Done():
+		s.finishJob(job.JobID, proto.JobStatusCancelled, "", "", -1)
+		return
+	}
 	defer func() { <-s.sem }()
+	if jobCtx.Err() != nil {
+		s.finishJob(job.JobID, proto.JobStatusCancelled, "", "", -1)
+		return
+	}
 
 	s.activeMu.Lock()
 	s.active++
@@ -631,14 +688,13 @@ func (s *Server) runJob(job proto.Job, timeout time.Duration, ca clientAddr) {
 		j.StartedAt = started
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	s.cancels.Store(job.JobID, cancel)
-	defer func() {
-		cancel()
-		s.cancels.Delete(job.JobID)
-	}()
+	ctx, cancel := context.WithTimeout(jobCtx, timeout)
+	defer cancel()
 
-	cmd := exec.CommandContext(ctx, job.Command[0], job.Command[1:]...)
+	// The runner owns cancellation, including the process tree. Do not let
+	// CommandContext race it by killing only the immediate child.
+	cmd := exec.Command(job.Command[0], job.Command[1:]...)
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Dir = job.Cwd
 	configureProc(cmd)
 
@@ -646,12 +702,23 @@ func (s *Server) runJob(job proto.Job, timeout time.Duration, ca clientAddr) {
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
 
+	if ctx.Err() != nil {
+		s.finishJob(job.JobID, proto.JobStatusCancelled, "", "", -1)
+		return
+	}
 	if err := cmd.Start(); err != nil {
 		s.finishJob(job.JobID, proto.JobStatusFailed, outBuf.String(), err.Error(), -1)
 		s.audit(auditEntry{JobID: job.JobID, Method: "EXEC", Path: strings.Join(job.Command, " "), Result: "start_failed", ExitCode: -1, ClientIP: ca.ClientIP, RemoteAddr: ca.RemoteAddr})
 		return
 	}
-	attachToJob(cmd)
+	if err := attachToJob(cmd); err != nil {
+		killTree(cmd)
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		s.finishJob(job.JobID, proto.JobStatusFailed, outBuf.String(), "process containment failed: "+err.Error(), -1)
+		s.audit(auditEntry{JobID: job.JobID, Method: "EXEC", Result: "containment_failed", ExitCode: -1, ClientIP: ca.ClientIP, RemoteAddr: ca.RemoteAddr})
+		return
+	}
 	defer detachJob(cmd)
 
 	done := make(chan error, 1)
@@ -672,6 +739,15 @@ func (s *Server) runJob(job proto.Job, timeout time.Duration, ca clientAddr) {
 		s.finishJob(job.JobID, status, outBuf.String(), errBuf.String(), -1)
 		s.audit(auditEntry{JobID: job.JobID, Method: "EXEC", Path: strings.Join(job.Command, " "), Result: result, ExitCode: -1, ClientIP: ca.ClientIP, RemoteAddr: ca.RemoteAddr})
 	case err := <-done:
+		if ctx.Err() != nil {
+			killTree(cmd)
+			status := proto.JobStatusTimeout
+			if errors.Is(ctx.Err(), context.Canceled) {
+				status = proto.JobStatusCancelled
+			}
+			s.finishJob(job.JobID, status, outBuf.String(), errBuf.String(), -1)
+			return
+		}
 		exit := 0
 		if err != nil {
 			var ee *exec.ExitError

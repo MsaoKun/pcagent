@@ -25,7 +25,7 @@ func killTree(cmd *exec.Cmd) {
 // attachToJob is a no-op on Unix: process-group setup in configureProc plus
 // killTree provides the same tree-kill guarantee that Windows gets from Job
 // Objects.
-func attachToJob(cmd *exec.Cmd) {}
+func attachToJob(cmd *exec.Cmd) error { return nil }
 
 // detachJob releases per-command state; nothing to do on Unix.
 func detachJob(cmd *exec.Cmd) {}

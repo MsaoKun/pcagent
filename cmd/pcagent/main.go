@@ -12,15 +12,19 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"pcagent/internal/auth"
@@ -82,6 +86,12 @@ Run 'pcagent serve -h' or 'pcagent admin -h' for options.
 }
 
 func runServe(args []string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return serveWithContext(ctx, args)
+}
+
+func serveWithContext(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "directory for credentials, jobs, audit log")
 	listen := fs.String("listen", defaultListen(), "listen address")
@@ -116,7 +126,25 @@ func runServe(args []string) error {
 		return fmt.Errorf("listen %s: %w", *listen, err)
 	}
 	fmt.Fprintf(os.Stderr, "[pcagent] listening on %s (data-dir=%s, install-dir=%q)\n", *listen, *dataDir, *installDir)
-	return httpSrv.Serve(ln)
+	done := make(chan error, 1)
+	go func() { done <- httpSrv.Serve(ln) }()
+	var serveErr error
+	select {
+	case <-ctx.Done():
+	case serveErr = <-done:
+	}
+	srv.BeginShutdown()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	httpErr := httpSrv.Shutdown(shutdownCtx)
+	if httpErr != nil {
+		_ = httpSrv.Close()
+	}
+	jobErr := srv.WaitJobs(shutdownCtx)
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		return serveErr
+	}
+	return errors.Join(httpErr, jobErr)
 }
 
 func runAdmin(args []string) error {
