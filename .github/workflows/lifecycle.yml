@@ -53,3 +53,8 @@ jobs:
             if ([Text.Encoding]::ASCII.GetString($bytes) -match '(?<!\r)\n|\r(?!\n)') { throw "Non-CRLF cmd: $($_.Name)" }
           }
           & .\windows\test-lifecycle.ps1
+      - name: Isolated key rotation integration test
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\windows\test-key-rotation.ps1
