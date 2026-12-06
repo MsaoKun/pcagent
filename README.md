@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.png" width="160" alt="pcagent logo — 溶接くん"></p>
+
 # pcagent — 自宅 Windows PC を Gemini Task などから HTTPS で操作する
 
 自宅の Windows PC 上で動く小さな HTTP サーバー（`pcagent.exe`）と、クライアント CLI（`pcctl`）。
