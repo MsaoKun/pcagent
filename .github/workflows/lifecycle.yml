@@ -1,0 +1,55 @@
+name: Lifecycle checks
+on:
+  pull_request:
+  push:
+    branches: ['fix/gui-stop-button']
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22.x'
+          cache: false
+      - run: go test ./...
+      - run: go vet ./...
+      - name: Cross-build
+        run: |
+          mkdir -p build
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o build/pcagent.exe ./cmd/pcagent
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o build/pcctl ./cmd/pcctl
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pcagent-lifecycle-build
+          path: build/
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22.x'
+          cache: false
+      - name: Windows Job Object and shutdown tests
+        run: go test ./internal/server -run 'TestShutdownCancelsQueuedJobs|TestWindowsJobTree' -count=1
+      - name: PowerShell 5.1 parse, encoding and mock tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-ChildItem windows -Filter *.ps1 | ForEach-Object {
+            $bytes = [IO.File]::ReadAllBytes($_.FullName)
+            if ($bytes.Length -lt 3 -or $bytes[0] -ne 239 -or $bytes[1] -ne 187 -or $bytes[2] -ne 191) { throw "Missing UTF-8 BOM: $($_.Name)" }
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count) { throw "Parse error in $($_.Name): $($errors -join '; ')" }
+          }
+          Get-ChildItem windows -Filter *.cmd | ForEach-Object {
+            $bytes = [IO.File]::ReadAllBytes($_.FullName)
+            if ($bytes | Where-Object { $_ -gt 127 }) { throw "Non-ASCII cmd: $($_.Name)" }
+            if ([Text.Encoding]::ASCII.GetString($bytes) -match '(?<!\r)\n|\r(?!\n)') { throw "Non-CRLF cmd: $($_.Name)" }
+          }
+          & .\windows\test-lifecycle.ps1
