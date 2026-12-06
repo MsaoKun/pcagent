@@ -36,15 +36,6 @@ jobs:
           cache: false
       - name: Windows Job Object and shutdown tests
         run: go test ./internal/server -run 'TestShutdownCancelsQueuedJobs|TestWindowsJobTree' -count=1
-      - name: Windows service SCM smoke test
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $exe = Join-Path $env:RUNNER_TEMP 'pcagent-service-ci.exe'
-          go build -o $exe ./cmd/pcagent
-          if ($LASTEXITCODE -ne 0) { throw 'Windows build failed' }
-          try { & .\windows\test-service.ps1 -ExePath $exe }
-          finally { Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue }
       - name: PowerShell 5.1 parse, encoding and mock tests
         shell: powershell
         run: |

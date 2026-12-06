@@ -424,7 +424,7 @@ function Update-StatusView {
     else { $lblUrl.Text = '（URL 未確認）' }
     if ($rt.Stopped) { $lblServer.Text = '停止中（ポート閉鎖確認済み）' }
     elseif ($rt.Running) { $lblServer.Text = '起動中' }
-    else { $lblServer.Text = "異常・確認中（サービス: $($rt.Service)、ポート: $($rt.Port)）" }
+    else { $lblServer.Text = "異常・確認中（PID: $($rt.ProcessIds -join ',')、ポート: $($rt.Port)）" }
     switch ($Snapshot.Funnel) {
         'on'       { $lblFunnel.Text = 'オン（公開設定あり）' }
         'off'      { $lblFunnel.Text = 'オフ（公開解除設定確認済み）' }

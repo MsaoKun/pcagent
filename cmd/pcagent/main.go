@@ -13,18 +13,18 @@ package main
 
 import (
 	"context"
-	"errors"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
-	"syscall"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"pcagent/internal/auth"
@@ -61,8 +61,6 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		err = runServe(os.Args[2:])
-	case "service":
-		err = runService(os.Args[2:])
 	case "admin":
 		err = runAdmin(os.Args[2:])
 	case "-h", "--help", "help":
@@ -81,7 +79,6 @@ func usage() {
 
 Commands:
   serve      run the HTTP server (bind to loopback; expose via Tailscale Funnel)
-  service    run under Windows Service Control Manager (Windows only)
   admin      local-only management (keys/tokens); not reachable via the API
 
 Run 'pcagent serve -h' or 'pcagent admin -h' for options.
@@ -91,10 +88,10 @@ Run 'pcagent serve -h' or 'pcagent admin -h' for options.
 func runServe(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return serveWithContext(ctx, args, func() {}, func() {})
+	return serveWithContext(ctx, args)
 }
 
-func serveWithContext(ctx context.Context, args []string, ready, stopping func()) error {
+func serveWithContext(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "directory for credentials, jobs, audit log")
 	listen := fs.String("listen", defaultListen(), "listen address")
@@ -129,7 +126,6 @@ func serveWithContext(ctx context.Context, args []string, ready, stopping func()
 		return fmt.Errorf("listen %s: %w", *listen, err)
 	}
 	fmt.Fprintf(os.Stderr, "[pcagent] listening on %s (data-dir=%s, install-dir=%q)\n", *listen, *dataDir, *installDir)
-	ready()
 	done := make(chan error, 1)
 	go func() { done <- httpSrv.Serve(ln) }()
 	var serveErr error
@@ -137,7 +133,6 @@ func serveWithContext(ctx context.Context, args []string, ready, stopping func()
 	case <-ctx.Done():
 	case serveErr = <-done:
 	}
-	stopping()
 	srv.BeginShutdown()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()

@@ -1,4 +1,4 @@
-﻿# Isolated lifecycle tests; never touch a live service, process, or Funnel.
+﻿# Isolated lifecycle tests; never touch a live process, or Funnel.
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'pcagent-common.ps1')
 function Assert-Equal($Actual, $Expected, [string]$Name) {
@@ -13,23 +13,27 @@ Assert-Equal (Convert-FunnelState $on $listen) 'on' 'matching public route'
 Assert-Equal (Convert-FunnelState ($on.Replace(':18787',':12345')) $listen) 'occupied' 'foreign route'
 Assert-Equal (Convert-FunnelState ($on.Replace('"node.example:443":true','"node.example:443":false')) $listen) 'off' 'private route'
 
-# Override process/service/network probes and native invocation locally.
+# Override process/network probes and native invocation locally.
 $script:Calls = @()
-$script:Service = 'Absent'
 $script:Funnel = 'on'
 $script:ExitCode = 0
 $script:Stopped = $true
 $script:Running = $true
-function Get-PcagentServiceState { return $script:Service }
 function Get-PcagentProcessState { return [pscustomobject]@{ Ids = @(1234); Unknown = $false } }
 function Get-TailscaleFunnelState { return $script:Funnel }
-function Get-PcagentConfig { return @{ LISTEN = '127.0.0.1:18787' } }
+function Get-PcagentConfig { return @{ LISTEN = '127.0.0.1:18787'; DATA_DIR = 'mock-data'; INSTALL_DIR = 'mock-install' } }
+function Get-ExePath { param([string]$Name); return "mock-$Name" }
+function Test-Path { param([string]$LiteralPath); return $LiteralPath -eq 'mock-pcagent.exe' }
+function Start-Process {
+    param($FilePath,$ArgumentList,$WorkingDirectory,$WindowStyle)
+    $script:Calls += "start $FilePath $ArgumentList"
+}
 function Get-Command {
     [CmdletBinding()]param([string]$Name, $CommandType)
     return [pscustomobject]@{ Source = 'mock-tailscale.exe' }
 }
 function Get-PcagentRuntimeState {
-    return [pscustomobject]@{ Service = $script:Service; Stopped = $script:Stopped; Running = $script:Running; ProcessIds = @(1234); ProcessUnknown = $false; Port = 'open' }
+    return [pscustomobject]@{ Stopped = $script:Stopped; Running = $script:Running; ProcessIds = @(1234); ProcessUnknown = $false; Port = 'open' }
 }
 function Wait-PcagentRuntime { param([bool]$WantRunning); return (Get-PcagentRuntimeState) }
 function Invoke-Captured {
@@ -48,20 +52,19 @@ $script:Funnel = 'on'
 $r = Stop-PcagentServer
 Assert-Equal $r.Ok $false 'failed command and remaining listener'
 $script:ExitCode = 0
-$script:Service = 'Running'
-$script:Funnel = 'on'
-$script:Stopped = $true
 $script:Calls = @()
+$script:Funnel = 'off'
+$script:Stopped = $true
 $r = Stop-PcagentServer
-Assert-Equal $r.Ok $true 'verified service stop'
-Assert-Equal ($script:Calls -contains 'stop pcagent') $true 'SCM stop'
-Assert-Equal ($script:Calls -contains '/PID 1234 /T /F') $false 'do not kill managed service'
-$script:Service = 'Stopped'
+Assert-Equal $r.Ok $true 'already-unpublished console stop'
+Assert-Equal ($script:Calls -contains '/PID 1234 /T /F') $true 'stop console even without Funnel'
 $script:Running = $false
 $script:Stopped = $true
 $script:Funnel = 'off'
 $r = Start-PcagentServer
 Assert-Equal $r.Ok $false 'startup without readiness is failure'
+Assert-Equal (@($script:Calls | Where-Object { $_ -like 'start mock-pcagent.exe serve *' }).Count) 1 'console serve launched'
+Assert-Equal $script:Funnel 'off' 'no publication before readiness'
 $script:Running = $true
 $script:Stopped = $false
 $r = Start-PcagentServer

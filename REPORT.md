@@ -2,20 +2,19 @@
 
 ## 判定
 
-A・B・C のコード修正と、隔離された GitHub-hosted Linux / Windows での自動検証を完了。
+ユーザーの方針変更により C は撤回。A・B と Go の Job Object 修正を維持し、コンソール運用に統一した。
 **実機への反映・公開運用は未実施。実機の GUI・Funnel・Drive については下記の受入確認が必要。**
 
 - 作業ブランチ: `fix/gui-stop-button`
 - ベース: `9121b3b8fb6e6c3eca6a86b52fdf48bddf0917a5`
-- 自動検証済みコード: `5775d93b0147673281032157382349488f51ecd8`
-- 検証: [GitHub Actions #47626754112](https://github.com/MsaoKun/pcagent/actions/runs/47626754112)
+- 最新の検証結果: [PR #2 の Checks](https://github.com/MsaoKun/pcagent/pull/2/checks)
 
 main への直接変更、実機 PC の操作・配備、実機の鍵・トークン・Drive フォルダの参照や変更は行っていない。
 Issue 本文には元のローカル作業環境専用の指示が含まれるが、今回のユーザー指示に従い GitHub の専用ブランチを成果物の置き場所とした。
 
 ## A. PowerShell の停止・起動処理
 
-- SCM の `pcagent` サービスが登録されている場合は `sc.exe start/stop`。従来のコンソール起動の場合は対象バイナリの serve/service プロセスを識別し、PID 指定の taskkill で終了する。サービスは原則として SCM 管理のまま扱い、停止失敗時に無条件の強制終了はしない。
+- コンソール専用。対象バイナリの serve プロセスを識別し、PID 指定の taskkill で終了する。管理者権限を要求する処理を追加しない。停止可否は既存の Windows プロセス権限に依存する。
 - 各外部コマンドの終了コードを取得。標準出力・標準エラーは別々に非同期で読み、待ち時間に上限を設ける。失敗時の画面表示にはコマンドの終了コードと検証結果を使う。
 - 停止では対象の Funnel 443 公開解除を先に試行する。サーバー停止、対象プロセスの消滅、LISTEN ポートの閉鎖、Funnel 状態を独立して再確認する。確認不能・残存・コマンド異常を無条件の成功にしない。
 - 起動ではサーバーの起動と HTTP 応答を確認してから Funnel を公開する。HTTP は無認証の 401 かつ pcagent の missing_auth エラーを確認する。公開設定に失敗した場合、ローカルサーバーが起動していても全体成功とはしない。
@@ -31,14 +30,11 @@ Issue 本文には元のローカル作業環境専用の指示が含まれる�
 - 監査ログの集計も状態照会側で実行し、UI スレッドの定期照会をブロックしない。
 - Funnel オフ表示はローカルの公開設定を確認した意味であり、外部クライアントからの実際の到達不能を直接証明するものではない。
 
-## C. Windows サービス
+## 方針変更
 
-- Go に Windows 専用 `pcagent.exe service` サブコマンドを追加。StartServiceCtrlDispatcherW / RegisterServiceCtrlHandlerExW / SetServiceStatus を標準ライブラリの syscall 経由で使用し、SCM の STOP / SHUTDOWN を受け取る。
-- `pcagent.exe serve` は維持。共通のサーバー起動・停止コードを使い、正常終了時は新規受付の停止、待機中・実行中ジョブのキャンセル、HTTP Shutdown、ジョブ終了待機を行う。
-- `windows/install-service.ps1` は任意の手動登録手段。専用の非管理者アカウントの Credential を指定し、Manual 起動で登録するだけ。自動起動や Funnel の有効化は行わない。SCM 操作権限とサービスとしてログオンする権限を別途設定すること。
-- `windows/README.txt` に使用方法・コンソール起動の互換性・Session 0 / Google Drive の制約を追記。
-- 外部モジュールは追加していない。go.mod は変更なし。x/sys/windows/svc を使う方法は実装を簡略化できるが、Issue の標準ライブラリ優先方針から今回は Win32 API を選択した。タスクスケジューラは依存関係を増やさないが、SCM による状態管理と標準 STOP 制御が得られないためサービスモードを主とし、従来の serve は残した。
-- SCM のみで停止すると Funnel 設定が残る場合がある。GUI の停止は両方を対象にする。管理用 HTTP API は追加しない。
+- C は対象外。サービス用 Go ファイル、登録スクリプト、SCM テスト、GUI のサービス分岐、作業用 lane.done を削除。
+- serve のシグナルによる正常終了処理は維持する。GUI の PID 指定 taskkill は強制終了であり、正常終了とは区別する。
+- 外部 Go モジュール追加なし。
 
 ## Job Object とジョブ停止
 
@@ -50,28 +46,14 @@ Issue 本文には元のローカル作業環境専用の指示が含まれる�
 - ジョブのキャンセル情報はキュー投入時に登録。サーバー停止開始後は新規ジョブを受付せず、待機中ジョブを含めて終了状態を保存する。
 - テスト終了時もジョブを待機するようにした。既存の TestExecJobIDConflict が TempDir 削除と非同期ジョブ書き込みの競合で一度失敗したため、テスト用サーバーの cleanup を変更した。
 
-## 自動検証結果
+## 自動検証
 
-[検証 run 47626754112](https://github.com/MsaoKun/pcagent/actions/runs/47626754112) の Linux / Windows ジョブがともに success。
-
-| 項目 | 結果 |
-|---|---|
-| Linux: go test ./... -count=3 | PASS（3 回） |
-| Linux: go vet ./... | PASS |
-| GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./cmd/pcagent | PASS |
-| GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./cmd/pcctl | PASS |
-| GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./... | PASS |
-| Windows: TestShutdownCancelsQueuedJobs / TestWindowsJobTree | PASS |
-| Windows: SCM サービスの起動・停止・再起動、HTTP 応答と停止後の待受ポート閉鎖 | PASS（隔離環境、2 サイクル） |
-| Windows PowerShell 5.1: 全 ps1 の Parser::ParseFile | PASS |
-| ps1 の UTF-8 BOM、cmd の ASCII + CRLF | PASS |
-| PowerShell の Funnel 判定、起動/停止成否、SCM 分岐のモックテスト | PASS |
-
-Windows Job Object テストでは実際に孫プロセスのハンドルを保持し、停止後にシグナル状態を確認した。SCM テストは GitHub-hosted Windows の一時サービス・一時ディレクトリ・ループバックポートのみを使用し、実機の SCM や Funnel には触れていない。
-既存の .cmd ファイルは変更していない。追加・変更した .ps1 は UTF-8 BOM 付き。ProcessStartInfo.ArgumentList は使用していない。
-
-ビルド成果物: [pcagent-lifecycle-build.zip](https://github.com/MsaoKun/pcagent/actions/runs/47626754112/artifacts/15978246432)（pcagent.exe、Linux pcctl）。
-バイナリは Git 履歴には追加せず Actions artifact とした。元のローカル ~/workspace パスへの配置は今回の GitHub 作業の範囲外。lane.done の 0 はコード修正・CI が完了した意味で、実機への配備承認を意味しない。
+最新の [PR #2 の Checks](https://github.com/MsaoKun/pcagent/pull/2/checks) を参照。
+Linux Go 全テスト3回、vet、Windows / Linux クロスビルド、Windows Job Object と停止テスト、
+PowerShell 5.1 構文・BOM/CRLF・コンソール起動停止および Funnel 判定のモックテストを維持。
+ビルド成果物は該当 GitHub Actions run の pcagent-lifecycle-build から取得する。
+以前の C を含む版の CI 成績を最新コードの合格証拠として扱わない。
+既存の .cmd は変更せず、変更した .ps1 は UTF-8 BOM を維持する。
 
 ## 実機で確認が必要な項目（未実施）
 
@@ -79,7 +61,7 @@ Windows Job Object テストでは実際に孫プロセスのハンドルを保�
 - [ ] WinForms 上の非同期起動・停止、連打抑止、定期更新、処理中と失敗の表示。外部から停止された場合も GUI を開き直さず更新されること。
 - [ ] 常駐エグゼキュータが起動した Session 0 のコンソールサーバーを Session 1 の GUI から対象 PID 指定で停止し、再起動されないこと。
 - [ ] 実機 Tailscale バージョンの JSON 形式、443 の対象ルート、Funnel 停止後に別ネットワークから pcagent に到達できないこと。Tailnet 自体と無関係なサービスを維持すること。
-- [ ] 実機にサービスを登録する場合の ACL、SCM 権限、サービスアカウントでの F: / Google Drive 仮想ドライブのアクセス。必要に応じて従来のコンソール運用を選択すること。
+- [ ] GUI / 常駐エグゼキュータから非昇格で起動し、F: / Google Drive 仮想ドライブへのアクセスを確認すること。
 - [ ] 既存ジョブがある状態での停止、実機の常駐エグゼキュータとの Job Object の入れ子制約、異常終了と再起動時の状態を確認。
 - [ ] 実機の鍵更新・失効フローが従来通り動くこと。秘密鍵・トークンの値をログや画面に表示しないこと。
 

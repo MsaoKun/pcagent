@@ -234,15 +234,7 @@ function Write-KeyInfo {
 }
 
 # ---------------------------------------------------------------- サーバー状態
-function Get-PcagentServiceState {
-    try { return (Get-Service -Name 'pcagent' -ErrorAction Stop).Status.ToString() }
-    catch {
-        if ($_.FullyQualifiedErrorId -like 'NoServiceFoundForGivenName*') { return 'Absent' }
-        return 'Unknown'
-    }
-}
-
-# Only the installed executable's serve/service instance is eligible for kill.
+# Only the installed executable's serve instance is eligible for kill.
 # An inaccessible matching process is unknown, not evidence that it stopped.
 function Get-PcagentProcessState {
     $target = [System.IO.Path]::GetFullPath((Get-ExePath 'pcagent.exe'))
@@ -252,7 +244,7 @@ function Get-PcagentProcessState {
         $all = @(Get-CimInstance Win32_Process -Filter "Name='pcagent.exe'" -OperationTimeoutSec 3 -ErrorAction Stop)
         foreach ($p in $all) {
             if (-not $p.ExecutablePath -or -not $p.CommandLine) { $unknown = $true; continue }
-            if ($p.ExecutablePath -ieq $target -and $p.CommandLine -match '(?i)\s"?(serve|service)"?(?:\s|$)') {
+            if ($p.ExecutablePath -ieq $target -and $p.CommandLine -match '(?i)\s"?serve"?(?:\s|$)') {
                 $ids += [int]$p.ProcessId
             }
         }
@@ -384,16 +376,12 @@ function Get-FunnelUrl {
 function Get-PcagentRuntimeState {
     $cfg = Get-PcagentConfig
     $p = Get-PcagentProcessState
-    $service = Get-PcagentServiceState
     $port = Get-PcagentPortState -Listen $cfg['LISTEN']
     $alive = $port -eq 'open' -and (Test-PcagentHttpAlive -Listen $cfg['LISTEN'])
-    $serviceStopped = $service -in @('Absent','Stopped')
-    # A service's PID may not be readable by an unelevated GUI. Do not
-    # declare stop verified unless both service and process checks agree.
-    $stopped = $serviceStopped -and -not $p.Unknown -and $p.Ids.Count -eq 0 -and $port -eq 'closed'
-    $running = $alive -and ($p.Ids.Count -gt 0 -or $service -eq 'Running')
+    $stopped = -not $p.Unknown -and $p.Ids.Count -eq 0 -and $port -eq 'closed'
+    $running = $alive -and $p.Ids.Count -gt 0
     return [pscustomobject]@{
-        Service = $service; ProcessIds = @($p.Ids); ProcessUnknown = $p.Unknown
+        ProcessIds = @($p.Ids); ProcessUnknown = $p.Unknown
         Port = $port; Alive = $alive; Stopped = $stopped; Running = $running
     }
 }
@@ -424,16 +412,11 @@ function Start-PcagentServer {
     $funnel = Get-TailscaleFunnelState
     if ($funnel -in @('unknown','occupied')) { return [pscustomobject]@{ Ok = $false; Message = 'Funnel 443 の状態が不明、または他用途で使用中です' } }
     if (-not $state.Running) {
-        if (-not $state.Stopped) { return [pscustomobject]@{ Ok = $false; Message = '既存プロセス・サービス・ポートの状態を確認してください' } }
-        if ($state.Service -eq 'Stopped') {
-            $r = Invoke-Captured -FilePath "$env:SystemRoot\System32\sc.exe" -ArgumentList @('start','pcagent')
-            if ($r.ExitCode -ne 0) { return [pscustomobject]@{ Ok = $false; Message = "サービス起動に失敗（終了コード $($r.ExitCode)）" } }
-        } else {
-            if (-not (Test-Path -LiteralPath $pcagent)) { return [pscustomobject]@{ Ok = $false; Message = 'pcagent.exe が見つかりません' } }
-            $serveArgs = @('serve','--data-dir',$cfg['DATA_DIR'],'--listen',$cfg['LISTEN'],'--install-dir',$cfg['INSTALL_DIR'],'--timeout','300','--max-jobs','4')
-            try { Start-Process -FilePath $pcagent -ArgumentList (Join-NativeArguments $serveArgs) -WorkingDirectory (Get-ScriptRoot) -WindowStyle Hidden }
-            catch { return [pscustomobject]@{ Ok = $false; Message = 'pcagent.exe を起動できませんでした' } }
-        }
+        if (-not $state.Stopped) { return [pscustomobject]@{ Ok = $false; Message = '既存プロセス・ポートの状態を確認してください' } }
+        if (-not (Test-Path -LiteralPath $pcagent)) { return [pscustomobject]@{ Ok = $false; Message = 'pcagent.exe が見つかりません' } }
+        $serveArgs = @('serve','--data-dir',$cfg['DATA_DIR'],'--listen',$cfg['LISTEN'],'--install-dir',$cfg['INSTALL_DIR'],'--timeout','300','--max-jobs','4')
+        try { Start-Process -FilePath $pcagent -ArgumentList (Join-NativeArguments $serveArgs) -WorkingDirectory (Get-ScriptRoot) -WindowStyle Hidden }
+        catch { return [pscustomobject]@{ Ok = $false; Message = 'pcagent.exe を起動できませんでした' } }
         $state = Wait-PcagentRuntime -WantRunning $true
         if (-not $state.Running) { return [pscustomobject]@{ Ok = $false; Message = '起動確認に失敗（プロセスまたは HTTP 応答なし）' } }
     }
@@ -464,27 +447,18 @@ function Stop-PcagentServer {
         $ok = $false
         $msgs += 'Funnel 443 の状態不明または他用途のため変更しません'
     }
-    $service = Get-PcagentServiceState
-    if ($service -notin @('Absent','Stopped','Unknown','StopPending')) {
+    $p = Get-PcagentProcessState
+    foreach ($id in $p.Ids) {
         try {
-            $r = Invoke-Captured -FilePath "$env:SystemRoot\System32\sc.exe" -ArgumentList @('stop','pcagent')
-            if ($r.ExitCode -ne 0) { $ok = $false; $msgs += "サービス停止要求失敗（終了コード $($r.ExitCode)）" }
-        } catch { $ok = $false; $msgs += 'サービス停止要求失敗' }
-    }
-    if ($service -in @('Absent','Stopped')) {
-        $p = Get-PcagentProcessState
-        foreach ($id in $p.Ids) {
-            try {
-                $r = Invoke-Captured -FilePath "$env:SystemRoot\System32\taskkill.exe" -ArgumentList @('/PID',[string]$id,'/T','/F')
-                if ($r.ExitCode -ne 0) { $ok = $false; $msgs += "taskkill PID $id 失敗（終了コード $($r.ExitCode)）" }
-            } catch { $ok = $false; $msgs += "PID $id の停止要求失敗" }
-        }
+            $r = Invoke-Captured -FilePath "$env:SystemRoot\System32\taskkill.exe" -ArgumentList @('/PID',[string]$id,'/T','/F')
+            if ($r.ExitCode -ne 0) { $ok = $false; $msgs += "taskkill PID $id 失敗（終了コード $($r.ExitCode)）" }
+        } catch { $ok = $false; $msgs += "PID $id の停止要求失敗" }
     }
     $state = Wait-PcagentRuntime -WantRunning $false
     $fs = Get-TailscaleFunnelState
     if (-not $state.Stopped) {
         $ok = $false
-        $msgs += "停止未確認：サービス=$($state.Service)、プロセス=$($state.ProcessIds -join ',')、不明=$($state.ProcessUnknown)、ポート=$($state.Port)"
+        $msgs += "停止未確認：プロセス=$($state.ProcessIds -join ',')、不明=$($state.ProcessUnknown)、ポート=$($state.Port)"
     } else { $msgs += 'サーバーの停止・待受ポート閉鎖を確認しました' }
     if ($fs -eq 'off') { $msgs += 'Funnel 公開解除設定を確認しました' }
     else { $ok = $false; $msgs += "Funnel 停止未確認（$fs）" }
