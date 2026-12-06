@@ -369,6 +369,85 @@ function Stop-PcagentServer {
     return [pscustomobject]@{ Ok = $true; Message = ($msgs -join ' / ') }
 }
 
+# ---------------------------------------------------------------- 接続履歴（監査ログ）
+# audit.jsonl を集計して、IPごとの「件数 / 最終接続時刻 / 鍵ID」を出す。
+# 表示行（文字列配列）を返す。ログが無い・空なら 1 行目だけ案内メッセージ。
+# client_ip が無い古いエントリは remote_addr の IP にフォールバックする。
+function Get-PcagentConnections {
+    $cfg = Get-PcagentConfig
+    $path = Join-Path $cfg['DATA_DIR'] 'audit.jsonl'
+    if (-not (Test-Path -LiteralPath $path)) {
+        return @('まだ記録がありません')
+    }
+
+    # IP -> @{ Count; Last; Keys(hashtable of keyID -> $true) }
+    $stats = @{}
+    $order = @()   # 初出順（同件数のとき安定して並べるため）
+    try {
+        $lines = @(Read-TextLines -Path $path)
+    } catch {
+        return @('監査ログを読めませんでした')
+    }
+
+    foreach ($line in $lines) {
+        $t = $line.Trim()
+        if (-not $t) { continue }
+        $obj = $null
+        try { $obj = $t | ConvertFrom-Json } catch { continue }  # 壊れた行は読み飛ばす
+        if (-not $obj) { continue }
+
+        # client_ip が無ければ remote_addr の IP（コロン前）を使う
+        $ip = ''
+        $hasCIP = $false
+        if ($obj.PSObject.Properties['client_ip']) { $hasCIP = $true }
+        if ($hasCIP -and $obj.client_ip) {
+            $ip = [string]$obj.client_ip
+        }
+        elseif (-not $hasCIP -and $obj.PSObject.Properties['remote_addr'] -and $obj.remote_addr) {
+            $ra = [string]$obj.remote_addr
+            # IPv6（[::1]:port）と IPv4（ip:port）の両方に対応
+            if ($ra -match '^\[(.+)\]:\d+$') { $ip = $Matches[1] }
+            elseif ($ra -match '^([^:]+):\d+$') { $ip = $Matches[1] }
+            else { $ip = $ra }
+        }
+        if (-not $ip) { continue }
+
+        $keyId = ''
+        if ($obj.PSObject.Properties['key_id'] -and $obj.key_id) { $keyId = [string]$obj.key_id }
+        $timeStr = ''
+        if ($obj.PSObject.Properties['time'] -and $obj.time) { $timeStr = [string]$obj.time }
+
+        if (-not $stats.ContainsKey($ip)) {
+            $stats[$ip] = @{ Count = 0; Last = ''; Keys = @{} }
+            $order += $ip
+        }
+        # note: $rec is read fresh each iteration; $stats[$ip]++ has a known
+        # PowerShell gotcha, so the count is incremented explicitly.
+        $stats[$ip].Count++
+        if ($timeStr -and $timeStr -gt $stats[$ip].Last) { $stats[$ip].Last = $timeStr }
+        if ($keyId) { $stats[$ip].Keys[$keyId] = $true }
+    }
+
+    if ($order.Count -eq 0) {
+        return @('まだ記録がありません')
+    }
+
+    # 新しい順（最終接続時刻の降順）。時刻の比較は ISO 8601 文字列で可能。
+    $sorted = @($order | Sort-Object { $stats[$_].Last } -Descending | Select-Object -First 20)
+
+    $out = @()
+    foreach ($ip in $sorted) {
+        $rec = $stats[$ip]
+        $keys = ''
+        if ($rec.Keys.Count -gt 0) { $keys = ($rec.Keys.Keys | Select-Object -First 3) -join ', ' }
+        else { $keys = '（鍵IDなし）' }
+        $last = $rec.Last
+        if (-not $last) { $last = '時刻不明' }
+        $out += ("{0}  件数 {1}  最終 {2}  鍵ID {3}" -f $ip, $rec.Count, $last, $keys)
+    }
+    return $out
+}
+
 # ---------------------------------------------------------------- 初期化
 function Get-PcagentIsFirstRun {
     # data が無い、または key-info.txt が無い ＝ 初回

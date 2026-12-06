@@ -85,6 +85,29 @@ $btnCopy.Add_Click({
 $form.Controls.Add($btnCopy)
 $script:rowY += 36
 
+# ================================================================ 接続履歴
+Add-SectionLabel '接続履歴'
+$lblConnHint = New-Object System.Windows.Forms.Label
+$lblConnHint.Text = 'いつもは Gemini の VM から 1 個だけのはず。見覚えのない IP が出たら停止ボタンで止めてください。'
+$lblConnHint.AutoSize = $true
+$lblConnHint.MaximumSize = New-Object System.Drawing.Size(500, 0)
+$lblConnHint.ForeColor = [System.Drawing.Color]::DimGray
+$lblConnHint.Location = New-Object System.Drawing.Point(24, $script:rowY)
+$form.Controls.Add($lblConnHint)
+$script:rowY += 20
+
+$txtConnections = New-Object System.Windows.Forms.TextBox
+$txtConnections.Multiline = $true
+$txtConnections.ReadOnly = $true
+$txtConnections.ScrollBars = 'Vertical'
+$txtConnections.WordWrap = $false
+$txtConnections.BackColor = [System.Drawing.Color]::White
+$txtConnections.Font = New-Object System.Drawing.Font('Consolas', 9)
+$txtConnections.Location = New-Object System.Drawing.Point(24, $script:rowY)
+$txtConnections.Size = New-Object System.Drawing.Size(492, 110)
+$form.Controls.Add($txtConnections)
+$script:rowY += 118
+
 # ================================================================ サーバー
 Add-SectionLabel 'サーバー'
 $btnStart = New-Object System.Windows.Forms.Button
@@ -356,6 +379,15 @@ function Refresh-Status {
     $lblKeyInfo.Text = if ($script:KeyInfo['CREDENTIAL_ID']) { "$($script:KeyInfo['CREDENTIAL_ID'])（期限 $($script:KeyInfo['EXPIRES'])）" } else { '未設定（初期設定を実行してください）' }
     $lblKeyDir.Text  = "ローカルの鍵フォルダ: $($script:Config['KEY_DIR'])"
     $lblInstallDir.Text = "インストール先: $($script:Config['INSTALL_DIR'])"
+    # 接続履歴（監査ログの集計）。失敗しても状態表示は止めない。
+    try {
+        $conns = @(Get-PcagentConnections)
+        $txtConnections.Lines = $conns
+        $txtConnections.SelectionStart = 0
+        $txtConnections.ScrollToCaret()
+    } catch {
+        $txtConnections.Lines = @('接続履歴を読み取れませんでした')
+    }
 }
 
 # ================================================================ 初回チェック

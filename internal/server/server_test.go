@@ -94,7 +94,25 @@ func (e *testEnv) call(t *testing.T, method, path string, body any, opts func(*s
 	if opts != nil {
 		opts(sr)
 	}
-	resp, err := http.DefaultClient.Do(sr.build())
+	send := func(r *http.Request) (*http.Response, error) {
+		return http.DefaultClient.Do(r)
+	}
+	if sr.remoteAddrOverride != "" {
+		// The server reads the connection address, so a client-side
+		// req.RemoteAddr is overwritten. Serve through a wrapper handler that
+		// forces the address. The signature covers the original URL's host, so
+		// remember it as signedHost and retarget only the transport URL.
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.RemoteAddr = sr.remoteAddrOverride
+			e.srv.Handler().ServeHTTP(w, r)
+		})
+		srv2 := httptest.NewServer(handler)
+		defer srv2.Close()
+		sr.origURL = sr.url
+		sr.signedHost = pathHostOnly(sr.url)
+		sr.url = strings.Replace(sr.url, sr.signedHost, strings.TrimPrefix(srv2.URL, "http://"), 1)
+	}
+	resp, err := send(sr.build())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,17 +123,40 @@ func (e *testEnv) call(t *testing.T, method, path string, body any, opts func(*s
 }
 
 type signedReq struct {
-	method, url string
-	body        []byte
-	token       string
-	keyPEM      string
-	keyID       string
-	tamperBody  bool
-	badSig      bool
-	oldTS       bool
-	nonce       string // fixed nonce for replay test
-	noAuth      bool
-	query       string
+	method, url        string
+	body               []byte
+	token              string
+	keyPEM             string
+	keyID              string
+	tamperBody         bool
+	badSig             bool
+	oldTS              bool
+	nonce              string // fixed nonce for replay test
+	noAuth             bool
+	query              string
+	remoteAddrOverride string            // forces the server-side r.RemoteAddr (applied by the wrapper handler in call; client-side values are overwritten)
+	extraHeaders       map[string]string // additional headers (e.g. X-Forwarded-For)
+	signedHost         string            // Host covered by the signature when it differs from the transport URL
+	origURL            string            // URL the signature was computed over (set when a test retargets the transport)
+}
+
+// pathHostOnly returns the host part of a full URL.
+func pathHostOnly(u string) string {
+	h := strings.TrimPrefix(strings.TrimPrefix(u, "https://"), "http://")
+	if i := strings.IndexByte(h, '/'); i >= 0 {
+		h = h[:i]
+	}
+	return h
+}
+
+// pathFromURL returns the path (without query) of a full URL.
+func pathFromURL(u string) string {
+	h := strings.TrimPrefix(strings.TrimPrefix(u, "https://"), "http://")
+	p := strings.TrimPrefix(strings.TrimPrefix(u, "http://"+strings.SplitN(h, "/", 2)[0]), "https://"+strings.SplitN(h, "/", 2)[0])
+	if i := strings.IndexByte(p, '?'); i >= 0 {
+		p = p[:i]
+	}
+	return p
 }
 
 func (sr *signedReq) build() *http.Request {
@@ -125,6 +166,9 @@ func (sr *signedReq) build() *http.Request {
 		bodyForSend[len(bodyForSend)-2] ^= 0x20
 	}
 	req, _ := http.NewRequest(sr.method, sr.url+sr.query, bytes.NewReader(bodyForSend))
+	if sr.signedHost != "" {
+		req.Host = sr.signedHost
+	}
 	if sr.noAuth {
 		return req
 	}
@@ -143,11 +187,17 @@ func (sr *signedReq) build() *http.Request {
 		rand.Read(b)
 		nonce = fmt.Sprintf("%x", b)
 	}
-	host := strings.TrimPrefix(strings.TrimPrefix(sr.url, "https://"), "http://")
+	// The signature covers the signed URL (original host), which may differ
+	// from the transport URL when a test retargets the request.
+	signURL := sr.url
+	if sr.signedHost != "" {
+		signURL = "http://" + sr.signedHost + pathFromURL(sr.origURL)
+	}
+	host := strings.TrimPrefix(strings.TrimPrefix(signURL, "https://"), "http://")
 	if i := strings.IndexByte(host, '/'); i >= 0 {
 		host = host[:i]
 	}
-	path := strings.TrimPrefix(strings.TrimPrefix(sr.url, "http://"+host), "https://"+host)
+	path := pathFromURL(signURL)
 	if i := strings.IndexByte(path, '?'); i >= 0 {
 		path = path[:i]
 	}
@@ -166,6 +216,9 @@ func (sr *signedReq) build() *http.Request {
 	req.Header.Set("X-Nonce", nonce)
 	req.Header.Set("X-Signature", sig)
 	req.Header.Set("Content-Type", "application/json")
+	for k, v := range sr.extraHeaders {
+		req.Header.Set(k, v)
+	}
 	return req
 }
 
@@ -655,6 +708,217 @@ func TestCredentialRoundTrip(t *testing.T) {
 	}
 	if got.CreatedAt != "2026-01-01T00:00:00Z" {
 		t.Fatalf("created_at must survive toggles: %s", got.CreatedAt)
+	}
+}
+
+// ---- acceptance: client IP in audit log ----
+
+func readAuditLines(t *testing.T, e *testEnv) []map[string]any {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(e.srv.cfg.DataDir, "audit.jsonl"))
+	if err != nil {
+		t.Fatalf("no audit log: %v", err)
+	}
+	var out []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if line == "" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("bad audit line %q: %v", line, err)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func str(m map[string]any, k string) string {
+	if v, ok := m[k].(string); ok {
+		return v
+	}
+	return ""
+}
+
+// lastAccepted returns the last audit line with an empty result (accepted).
+func lastAccepted(t *testing.T, e *testEnv) map[string]any {
+	t.Helper()
+	lines := readAuditLines(t, e)
+	for i := len(lines) - 1; i >= 0; i-- {
+		if str(lines[i], "result") == "" {
+			return lines[i]
+		}
+	}
+	t.Fatal("no accepted audit entry found")
+	return nil
+}
+
+func TestAuditRecordsLoopbackXFF(t *testing.T) {
+	e := newTestEnv(t)
+	// httptest always listens on 127.0.0.1, so this is a proxy-arriving
+	// request: X-Forwarded-For must win over RemoteAddr.
+	code, _ := e.call(t, "POST", "/v1/status", proto.StatusRequest{}, func(sr *signedReq) {
+		sr.extraHeaders = map[string]string{"X-Forwarded-For": " 203.0.113.7 "}
+	})
+	if code != 200 {
+		t.Fatalf("want 200, got %d", code)
+	}
+	a := lastAccepted(t, e)
+	if str(a, "client_ip") != "203.0.113.7" {
+		t.Fatalf("want client_ip 203.0.113.7, got %q", str(a, "client_ip"))
+	}
+	if !strings.HasPrefix(str(a, "remote_addr"), "127.0.0.1") {
+		t.Fatalf("want remote_addr 127.0.0.1:*, got %q", str(a, "remote_addr"))
+	}
+}
+
+func TestAuditRecordsCGNATXFF(t *testing.T) {
+	e := newTestEnv(t)
+	// CGNAT peer is a trusted proxy (tailscale funnel); XFF wins, first hop.
+	code, _ := e.call(t, "POST", "/v1/status", proto.StatusRequest{}, func(sr *signedReq) {
+		sr.remoteAddrOverride = "100.101.102.103:54321"
+		sr.extraHeaders = map[string]string{"X-Forwarded-For": "198.51.100.9, 203.0.113.7"}
+	})
+	if code != 200 {
+		t.Fatalf("want 200, got %d", code)
+	}
+	a := lastAccepted(t, e)
+	if str(a, "client_ip") != "198.51.100.9" {
+		t.Fatalf("want first hop 198.51.100.9, got %q", str(a, "client_ip"))
+	}
+	if str(a, "remote_addr") != "100.101.102.103:54321" {
+		t.Fatalf("want verbatim remote_addr, got %q", str(a, "remote_addr"))
+	}
+}
+
+func TestAuditDirectConnectionSpoofedXFF(t *testing.T) {
+	e := newTestEnv(t)
+	// Public peer: RemoteAddr must win even if XFF claims otherwise.
+	code, _ := e.call(t, "POST", "/v1/status", proto.StatusRequest{}, func(sr *signedReq) {
+		sr.remoteAddrOverride = "203.0.113.99:44444"
+		sr.extraHeaders = map[string]string{"X-Forwarded-For": "1.2.3.4"}
+	})
+	if code != 200 {
+		t.Fatalf("want 200, got %d", code)
+	}
+	a := lastAccepted(t, e)
+	if str(a, "client_ip") != "203.0.113.99" {
+		t.Fatalf("want client_ip 203.0.113.99 (RemoteAddr wins), got %q", str(a, "client_ip"))
+	}
+}
+
+func TestAuditIPv6(t *testing.T) {
+	e := newTestEnv(t)
+	// Loopback ::1 peer is a trusted proxy (funnel can proxy over IPv6),
+	// so XFF wins; also covers IPv6 address formatting.
+	code, _ := e.call(t, "POST", "/v1/status", proto.StatusRequest{}, func(sr *signedReq) {
+		sr.remoteAddrOverride = "[::1]:54321"
+		sr.extraHeaders = map[string]string{"X-Forwarded-For": "2001:db8::1"}
+	})
+	if code != 200 {
+		t.Fatalf("want 200, got %d", code)
+	}
+	a := lastAccepted(t, e)
+	if str(a, "client_ip") != "2001:db8::1" {
+		t.Fatalf("want client_ip 2001:db8::1, got %q", str(a, "client_ip"))
+	}
+}
+
+func TestAuditXFFEmptyOrInvalidFallsBack(t *testing.T) {
+	e := newTestEnv(t)
+	cases := []struct {
+		name string
+		xff  string
+	}{
+		{"empty", ""},
+		{"invalid", "not-an-ip"},
+	}
+	for _, tc := range cases {
+		code, _ := e.call(t, "POST", "/v1/status", proto.StatusRequest{}, func(sr *signedReq) {
+			sr.extraHeaders = map[string]string{"X-Forwarded-For": tc.xff}
+		})
+		if code != 200 {
+			t.Fatalf("%s: want 200, got %d", tc.name, code)
+		}
+		a := lastAccepted(t, e)
+		if str(a, "client_ip") != "127.0.0.1" {
+			t.Fatalf("%s: want fallback to 127.0.0.1, got %q", tc.name, str(a, "client_ip"))
+		}
+	}
+}
+
+func TestAuditRejectAndExecRecordClientIP(t *testing.T) {
+	e := newTestEnv(t)
+	// Rejected request (bad signature) must also carry the IP.
+	code, _ := e.call(t, "POST", "/v1/status", proto.StatusRequest{}, func(sr *signedReq) {
+		sr.badSig = true
+		sr.extraHeaders = map[string]string{"X-Forwarded-For": "203.0.113.55"}
+	})
+	if code != 401 {
+		t.Fatalf("want 401, got %d", code)
+	}
+	lines := readAuditLines(t, e)
+	var reject map[string]any
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.HasPrefix(str(lines[i], "result"), "reject:") {
+			reject = lines[i]
+			break
+		}
+	}
+	if reject == nil {
+		t.Fatal("no reject audit entry")
+	}
+	if str(reject, "client_ip") != "203.0.113.55" {
+		t.Fatalf("reject entry: want client_ip 203.0.113.55, got %q", str(reject, "client_ip"))
+	}
+
+	// Exec result audit entries must carry the IP too.
+	id := "job-audit-ip-00000001"
+	code, _ = e.call(t, "POST", "/v1/exec", proto.ExecRequest{
+		JobID:   id,
+		Command: []string{sh(), "-c", "echo ip"},
+	}, func(sr *signedReq) {
+		sr.extraHeaders = map[string]string{"X-Forwarded-For": "203.0.113.66"}
+	})
+	if code != 202 {
+		t.Fatalf("want 202, got %d", code)
+	}
+	waitJobDone(t, e, id)
+	lines = readAuditLines(t, e)
+	var execEntry map[string]any
+	for _, l := range lines {
+		if str(l, "job_id") == id {
+			execEntry = l
+		}
+	}
+	if execEntry == nil {
+		t.Fatal("no exec audit entry")
+	}
+	if str(execEntry, "client_ip") != "203.0.113.66" {
+		t.Fatalf("exec entry: want client_ip 203.0.113.66, got %q", str(execEntry, "client_ip"))
+	}
+}
+
+func TestRemoteAddrIsTrustedProxy(t *testing.T) {
+	cases := []struct {
+		addr string
+		want bool
+	}{
+		{"127.0.0.1:1234", true},
+		{"127.5.5.5:80", true},
+		{"[::1]:80", true},
+		{"100.64.0.1:1", true},
+		{"100.127.255.254:1", true},
+		{"100.128.0.1:1", false},
+		{"10.0.0.1:1", false},
+		{"203.0.113.5:1", false},
+		{"", false},
+		{"garbage", false},
+	}
+	for _, tc := range cases {
+		if got := remoteAddrIsTrustedProxy(tc.addr); got != tc.want {
+			t.Errorf("remoteAddrIsTrustedProxy(%q) = %v, want %v", tc.addr, got, tc.want)
+		}
 	}
 }
 

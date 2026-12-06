@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -30,6 +31,13 @@ const MaxBodyBytes = 1 << 20
 
 // MaxOutputBytes caps captured stdout/stderr per job (1 MiB each).
 const MaxOutputBytes = 1 << 20
+
+// ctxKeyRemoteAddr carries the request's client IP and raw RemoteAddr through
+// the request context so audit entries (including async job audits) can record
+// where a request came from.
+type ctxKey int
+
+const ctxKeyRemoteAddr ctxKey = iota
 
 // DefaultJobTimeout is the default exec timeout (spec: 300s).
 const DefaultJobTimeout = 300 * time.Second
@@ -104,13 +112,70 @@ func (s *Server) Handler() http.Handler {
 // ---- audit ----
 
 type auditEntry struct {
-	Time     string `json:"time"`
-	KeyID    string `json:"key_id,omitempty"`
-	Method   string `json:"method"`
-	Path     string `json:"path"`
-	JobID    string `json:"job_id,omitempty"`
-	Result   string `json:"result"`
-	ExitCode int    `json:"exit_code,omitempty"`
+	Time       string `json:"time"`
+	KeyID      string `json:"key_id,omitempty"`
+	Method     string `json:"method"`
+	Path       string `json:"path"`
+	JobID      string `json:"job_id,omitempty"`
+	Result     string `json:"result"`
+	ExitCode   int    `json:"exit_code,omitempty"`
+	ClientIP   string `json:"client_ip,omitempty"`
+	RemoteAddr string `json:"remote_addr,omitempty"`
+}
+
+// clientAddr holds the audit-relevant view of where a request came from.
+type clientAddr struct {
+	ClientIP   string // best guess at the real client IP
+	RemoteAddr string // r.RemoteAddr verbatim (debugging)
+}
+
+// remoteAddrIsTrustedProxy reports whether requests arriving at this address
+// are expected to come through a trusted local proxy, in which case
+// X-Forwarded-For is what the proxy recorded.
+//
+//	True : loopback (127.0.0.0/8, ::1) and CGNAT (100.64.0.0/10, the Tailscale
+//	       range used by tailscale funnel). A request seen at one of these is
+//	       proxied locally, so the first X-Forwarded-For hop is the real client.
+//	False: anything else. The peer is a real remote host, so it can forge
+//	       X-Forwarded-For freely and we must not trust it.
+func remoteAddrIsTrustedProxy(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr // no port present
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	cgnat := &net.IPNet{IP: net.ParseIP("100.64.0.0"), Mask: net.CIDRMask(10, 32)}
+	return cgnat.Contains(ip)
+}
+
+// clientAddrFor derives the audit IP fields from a request. For proxy-arriving
+// requests (loopback/CGNAT peer) the first valid X-Forwarded-For hop is used
+// as ClientIP; for direct requests RemoteAddr always wins, so a forged
+// X-Forwarded-For cannot spoof the recorded client IP.
+func clientAddrFor(r *http.Request) clientAddr {
+	remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		remoteHost = r.RemoteAddr
+	}
+	ca := clientAddr{ClientIP: remoteHost, RemoteAddr: r.RemoteAddr}
+	if !remoteAddrIsTrustedProxy(r.RemoteAddr) {
+		return ca
+	}
+	xff := r.Header.Get("X-Forwarded-For")
+	if xff == "" {
+		return ca
+	}
+	hop := strings.TrimSpace(strings.Split(xff, ",")[0])
+	if ip := net.ParseIP(hop); ip != nil {
+		ca.ClientIP = ip.String()
+	}
+	return ca
 }
 
 func (s *Server) audit(e auditEntry) {
@@ -131,10 +196,14 @@ func (s *Server) audit(e auditEntry) {
 func (s *Server) wrap(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		keyID := r.Header.Get("X-Key-Id")
+		// Compute the client IP once per request and carry it in the context so
+		// every audit call (reject, accepted, and async job audits) records it.
+		ca := clientAddrFor(r)
+		r = r.WithContext(context.WithValue(r.Context(), ctxKeyRemoteAddr, ca))
 		reject := func(code int, msg, kind string, audited bool) {
 			s.writeErr(w, r, code, msg, kind)
 			if audited {
-				s.audit(auditEntry{KeyID: keyID, Method: r.Method, Path: r.URL.Path, Result: "reject:" + kind})
+				s.audit(auditEntry{KeyID: keyID, Method: r.Method, Path: r.URL.Path, Result: "reject:" + kind, ClientIP: ca.ClientIP, RemoteAddr: ca.RemoteAddr})
 			}
 		}
 
@@ -225,7 +294,7 @@ func (s *Server) wrap(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 
-		s.audit(auditEntry{KeyID: keyID, Method: r.Method, Path: r.URL.Path})
+		s.audit(auditEntry{KeyID: keyID, Method: r.Method, Path: r.URL.Path, ClientIP: ca.ClientIP, RemoteAddr: ca.RemoteAddr})
 		// Hand the (verified) body to the handler: the pipeline already read it.
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		next(w, r)
@@ -528,11 +597,21 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	go s.runJob(job, timeout)
+	// Carry the client address into the job so async audit entries record it.
+	go s.runJob(job, timeout, clientAddrFromCtx(r.Context()))
 	writeJSON(w, http.StatusAccepted, proto.JobResponse{Job: job})
 }
 
-func (s *Server) runJob(job proto.Job, timeout time.Duration) {
+// clientAddrFromCtx returns the client address stored in a request context,
+// or a zero value if none is present.
+func clientAddrFromCtx(ctx context.Context) clientAddr {
+	if v, ok := ctx.Value(ctxKeyRemoteAddr).(clientAddr); ok {
+		return v
+	}
+	return clientAddr{}
+}
+
+func (s *Server) runJob(job proto.Job, timeout time.Duration, ca clientAddr) {
 	// Concurrency gate (blocks this detached goroutine, not the HTTP handler).
 	s.sem <- struct{}{}
 	defer func() { <-s.sem }()
@@ -569,7 +648,7 @@ func (s *Server) runJob(job proto.Job, timeout time.Duration) {
 
 	if err := cmd.Start(); err != nil {
 		s.finishJob(job.JobID, proto.JobStatusFailed, outBuf.String(), err.Error(), -1)
-		s.audit(auditEntry{JobID: job.JobID, Method: "EXEC", Path: strings.Join(job.Command, " "), Result: "start_failed", ExitCode: -1})
+		s.audit(auditEntry{JobID: job.JobID, Method: "EXEC", Path: strings.Join(job.Command, " "), Result: "start_failed", ExitCode: -1, ClientIP: ca.ClientIP, RemoteAddr: ca.RemoteAddr})
 		return
 	}
 	attachToJob(cmd)
@@ -591,7 +670,7 @@ func (s *Server) runJob(job proto.Job, timeout time.Duration) {
 			result = "cancelled"
 		}
 		s.finishJob(job.JobID, status, outBuf.String(), errBuf.String(), -1)
-		s.audit(auditEntry{JobID: job.JobID, Method: "EXEC", Path: strings.Join(job.Command, " "), Result: result, ExitCode: -1})
+		s.audit(auditEntry{JobID: job.JobID, Method: "EXEC", Path: strings.Join(job.Command, " "), Result: result, ExitCode: -1, ClientIP: ca.ClientIP, RemoteAddr: ca.RemoteAddr})
 	case err := <-done:
 		exit := 0
 		if err != nil {
@@ -607,7 +686,7 @@ func (s *Server) runJob(job proto.Job, timeout time.Duration) {
 			status = proto.JobStatusFailed
 		}
 		s.finishJob(job.JobID, status, outBuf.String(), errBuf.String(), exit)
-		s.audit(auditEntry{JobID: job.JobID, Method: "EXEC", Path: strings.Join(job.Command, " "), Result: status, ExitCode: exit})
+		s.audit(auditEntry{JobID: job.JobID, Method: "EXEC", Path: strings.Join(job.Command, " "), Result: status, ExitCode: exit, ClientIP: ca.ClientIP, RemoteAddr: ca.RemoteAddr})
 	}
 }
 
