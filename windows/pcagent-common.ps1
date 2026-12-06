@@ -168,13 +168,17 @@ function Invoke-Captured {
         [Parameter(Mandatory = $true)][string]$FilePath,
         [string[]]$ArgumentList = @(),
         [string]$WorkingDirectory = $null,
-        [int]$TimeoutMs = 15000
+        [int]$TimeoutMs = 15000,
+        [hashtable]$EnvironmentOverrides = @{}
     )
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $FilePath
     $psi.Arguments = Join-NativeArguments $ArgumentList
     if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
     $psi.UseShellExecute = $false
+    foreach ($name in $EnvironmentOverrides.Keys) {
+        $psi.EnvironmentVariables[[string]$name] = [string]$EnvironmentOverrides[$name]
+    }
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
@@ -705,9 +709,9 @@ function Update-PcagentKey {
             return [pscustomobject]@{ Ok = $false; Message = "add-key のID（$addId）と gen-key のID（$newId）が一致しません。古い鍵はそのままです" }
         }
 
-        # 手順4: サーバーが起動中なら接続確認（本物の config はバックアップ→復旧）
+        # 手順4: サーバーが起動中なら独立した子プロセスで接続確認
         if (Get-PcagentProcessRunning) {
-            $conn = Test-PcagentConnectionWithTmpKey -TmpDir $tmpDir -Config $cfg
+            $conn = Test-PcagentConnectionWithTmpKey -TmpDir $tmpDir -Config $cfg -ExpectedKeyId $newId
             if (-not $conn.Ok) {
                 return [pscustomobject]@{
                     Ok = $false
@@ -747,6 +751,7 @@ function Update-PcagentKey {
             NewCredentialId  = $newId
             OldCredentialId  = $oldId
             Expires          = $NewExpiresDate
+            RotationConfig   = $cfg.Clone()
             Message          = "新しい鍵を作成し、登録しました（ID: $newId、期限 $NewExpiresDate）"
             DriveCopyMessage = $driveMsg
         }
@@ -756,115 +761,105 @@ function Update-PcagentKey {
     }
 }
 
-# 一時的な config（key_id なし）と PCCTL_KEY_FILE / PCCTL_TOKEN_FILE で
-# pcctl status を実行し、protocol: pcagent/1 が返るか確認する。
-# 本物の config（%USERPROFILE%\.config\pcctl\config.json）はバックアップ→復旧。
-function Test-PcagentConnectionWithTmpKey {
+# pcctl derives its config path from os.UserHomeDir (USERPROFILE on Windows).
+# Only its child process sees this isolated profile and credential paths.
+# The actual user's config and environment are never edited, even on failure.
+function Test-PcagentKeyConnection {
     param(
-        [Parameter(Mandatory = $true)][string]$TmpDir,
-        [Parameter(Mandatory = $true)][hashtable]$Config
+        [Parameter(Mandatory = $true)][string]$KeyDirectory,
+        [Parameter(Mandatory = $true)][hashtable]$Config,
+        [Parameter(Mandatory = $true)][string]$ExpectedKeyId
     )
-    $pcctl = Get-ExePath 'pcctl.exe'
-    $realConfig = Join-Path $env:USERPROFILE '.config\pcctl\config.json'
-    $backup = $null
-    $hadRealConfig = Test-Path -LiteralPath $realConfig
+    $profileDir = $null
     try {
-        $cfgDir = Split-Path -Parent $realConfig
-        if (-not (Test-Path -LiteralPath $cfgDir)) { [void](New-Item -ItemType Directory -Path $cfgDir -Force) }
-        if ($hadRealConfig) {
-            $backup = "$realConfig.bak-pcagent"
-            Copy-Item -LiteralPath $realConfig -Destination $backup -Force
+        # Do not transmit credentials to an external URL from a settings file.
+        $listen = [string]$Config['LISTEN']
+        if ($listen -notmatch '^(?:127\.0\.0\.1|localhost|\[::1\]):[0-9]{1,5}$') {
+            return [pscustomobject]@{ Verified = $false; KeyId = ''; Message = 'LISTEN はループバックアドレスとポートを指定してください' }
         }
-        [System.IO.File]::WriteAllText($realConfig, '{"url": "http://127.0.0.1:18787"}', (New-Object System.Text.UTF8Encoding($false)))
-
-        $env:PCCTL_KEY_FILE   = (Join-Path $TmpDir 'client.key')
-        $env:PCCTL_TOKEN_FILE = (Join-Path $TmpDir 'token')
-
-        $r = Invoke-Captured -FilePath $pcctl -ArgumentList @('status')
-        if ($r.ExitCode -eq 0 -and $r.Output -match 'protocol:\s*pcagent/1') {
-            return [pscustomobject]@{ Ok = $true; Message = '' }
+        $uri = [uri]("http://$listen/")
+        if (-not $uri.IsLoopback -or $uri.Port -lt 1) {
+            return [pscustomobject]@{ Verified = $false; KeyId = ''; Message = 'LISTEN が無効です' }
         }
-        return [pscustomobject]@{ Ok = $false; Message = "pcctl status が期待通りではありません（exit $($r.ExitCode)）: $($r.Error)$($r.Output)" }
-    }
-    finally {
-        # 本物の config を必ず復旧する（元々無かった場合は一時 config を消す）
-        try {
-            if ($backup -and (Test-Path -LiteralPath $backup)) {
-                Copy-Item -LiteralPath $backup -Destination $realConfig -Force
-                Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
-            }
-            elseif (-not $hadRealConfig) {
-                Remove-Item -LiteralPath $realConfig -Force -ErrorAction SilentlyContinue
-            }
-        } catch { }
-        $env:PCCTL_KEY_FILE = $null
-        $env:PCCTL_TOKEN_FILE = $null
+
+        $profileDir = Join-Path ([System.IO.Path]::GetTempPath()) ('pcagent-check-' + [guid]::NewGuid().ToString('N'))
+        $configDir = Join-Path $profileDir '.config\pcctl'
+        [void](New-Item -ItemType Directory -Path $configDir -Force -ErrorAction Stop)
+        $json = @{ url = "http://$listen"; key_id = $ExpectedKeyId } | ConvertTo-Json -Compress
+        [System.IO.File]::WriteAllText((Join-Path $configDir 'config.json'), $json, (New-Object System.Text.UTF8Encoding($false)))
+
+        $childEnv = @{
+            USERPROFILE = $profileDir
+            PCCTL_KEY_FILE = (Join-Path $KeyDirectory 'client.key')
+            PCCTL_TOKEN_FILE = (Join-Path $KeyDirectory 'token')
+            NO_PROXY = 'localhost,127.0.0.1,::1'
+        }
+        $r = Invoke-Captured -FilePath (Get-ExePath 'pcctl.exe') -ArgumentList @('status') -EnvironmentOverrides $childEnv
+        # Never include raw process output in a verification error.
+        if ($r.ExitCode -ne 0 -or $r.Output -notmatch '(?m)^protocol:\s*pcagent/1[ \t\r]*$') {
+            return [pscustomobject]@{ Verified = $false; KeyId = ''; Message = "pcctl status による接続確認に失敗しました（exit $($r.ExitCode)）" }
+        }
+        $id = ''
+        if ($r.Output -match '(?m)^key_id:[ \t]*([A-Za-z0-9]+)[ \t\r]*$') { $id = $Matches[1] }
+        if (-not $id -or $id -cne $ExpectedKeyId) {
+            return [pscustomobject]@{ Verified = $false; KeyId = $id; Message = '接続確認で期待した鍵 ID と一致しません' }
+        }
+        return [pscustomobject]@{ Verified = $true; KeyId = $id; Message = '鍵の接続を確認できました' }
+    } catch {
+        return [pscustomobject]@{ Verified = $false; KeyId = ''; Message = '鍵の接続確認を実行できませんでした' }
+    } finally {
+        if ($profileDir) { Remove-Item -LiteralPath $profileDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
-# ---------------------------------------------------------------- 失効確認
-# KEY_FOLDER の client.key / token で pcctl status を実行し、
-# 返ってきた key_id が新しい ID と一致するか確認する。
-# 戻り値: [pscustomobject]@{ Verified(bool), KeyId, Message }
-function Test-PcagentDriveKey {
+function Test-PcagentConnectionWithTmpKey {
     param(
+        [Parameter(Mandatory = $true)][string]$TmpDir,
+        [Parameter(Mandatory = $true)][hashtable]$Config,
         [Parameter(Mandatory = $true)][string]$ExpectedKeyId
     )
-    $cfg = Get-PcagentConfig
-    $keyFolder = $cfg['KEY_FOLDER']
-    $pcctl = Get-ExePath 'pcctl.exe'
-    $clientKey = Join-Path $keyFolder 'client.key'
-    $tokenFile = Join-Path $keyFolder 'token'
+    $r = Test-PcagentKeyConnection -KeyDirectory $TmpDir -Config $Config -ExpectedKeyId $ExpectedKeyId
+    return [pscustomobject]@{ Ok = $r.Verified; Message = $r.Message }
+}
 
-    if (-not (Test-Path -LiteralPath $keyFolder)) {
-        return [pscustomobject]@{ Verified = $false; KeyId = ''; Message = "Drive の鍵フォルダが見つかりません: $keyFolder" }
+# ---------------------------------------------------------------- 失効確認
+function Test-PcagentDriveKey {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExpectedKeyId,
+        [Parameter(Mandatory = $true)][hashtable]$Config
+    )
+    $keyFolder = $Config['KEY_FOLDER']
+    if (-not (Test-Path -LiteralPath $keyFolder) -or
+        -not (Test-Path -LiteralPath (Join-Path $keyFolder 'client.key') -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $keyFolder 'token') -PathType Leaf)) {
+        return [pscustomobject]@{ Verified = $false; Missing = $true; KeyId = ''; Message = 'Drive の鍵フォルダまたは鍵ファイルが見つかりません' }
     }
-    if (-not (Test-Path -LiteralPath $clientKey) -or -not (Test-Path -LiteralPath $tokenFile)) {
-        return [pscustomobject]@{ Verified = $false; KeyId = ''; Message = "Drive の鍵フォルダに client.key / token がありません: $keyFolder" }
-    }
+    $r = Test-PcagentKeyConnection -KeyDirectory $keyFolder -Config $Config -ExpectedKeyId $ExpectedKeyId
+    return [pscustomobject]@{ Verified = $r.Verified; Missing = $false; KeyId = $r.KeyId; Message = $r.Message }
+}
 
-    $realConfig = Join-Path $env:USERPROFILE '.config\pcctl\config.json'
-    $backup = $null
-    $hadRealConfig = Test-Path -LiteralPath $realConfig
-    try {
-        if ($hadRealConfig) {
-            $backup = "$realConfig.bak-pcagent"
-            Copy-Item -LiteralPath $realConfig -Destination $backup -Force
-        }
-        $cfgDir2 = Split-Path -Parent $realConfig
-        if (-not (Test-Path -LiteralPath $cfgDir2)) { [void](New-Item -ItemType Directory -Path $cfgDir2 -Force) }
-        [System.IO.File]::WriteAllText($realConfig, '{"url": "http://127.0.0.1:18787"}', (New-Object System.Text.UTF8Encoding($false)))
-        $env:PCCTL_KEY_FILE = $clientKey
-        $env:PCCTL_TOKEN_FILE = $tokenFile
+# Revoke against the store used for registration, never an implicit default.
+function Test-PcagentRotationTarget {
+    param([hashtable]$Config, [hashtable]$RotationConfig)
+    if (-not $Config -or -not $RotationConfig) { return $false }
+    foreach ($name in @('DATA_DIR','KEY_DIR','LISTEN')) {
+        if (-not $Config[$name] -or $Config[$name] -ne $RotationConfig[$name]) { return $false }
+    }
+    return $true
+}
 
-        $r = Invoke-Captured -FilePath $pcctl -ArgumentList @('status')
-        if ($r.ExitCode -ne 0 -or $r.Output -notmatch 'protocol:\s*pcagent/1') {
-            return [pscustomobject]@{ Verified = $false; KeyId = ''; Message = "接続確認に失敗しました: $($r.Error)$($r.Output)" }
-        }
-        $keyId = ''
-        if ($r.Output -match 'key_id:\s*([A-Za-z0-9]+)') { $keyId = $Matches[1] }
-        if (-not $keyId) {
-            return [pscustomobject]@{ Verified = $false; KeyId = ''; Message = 'status 出力から key_id を取れませんでした' }
-        }
-        if ($keyId -ne $ExpectedKeyId) {
-            return [pscustomobject]@{ Verified = $false; KeyId = $keyId; Message = "Drive の鍵のID（$keyId）と新しいID（$ExpectedKeyId）が一致しません" }
-        }
-        return [pscustomobject]@{ Verified = $true; KeyId = $keyId; Message = 'Drive の鍵を確認できました' }
+function Revoke-PcagentOldKey {
+    param(
+        [Parameter(Mandatory = $true)][string]$OldKeyId,
+        [Parameter(Mandatory = $true)][string]$NewKeyId,
+        [Parameter(Mandatory = $true)][hashtable]$Config,
+        [Parameter(Mandatory = $true)][hashtable]$RotationConfig
+    )
+    if ($OldKeyId -eq $NewKeyId -or -not (Test-PcagentRotationTarget -Config $Config -RotationConfig $RotationConfig)) {
+        return [pscustomobject]@{ Ok = $false; Message = '失効対象の鍵 ID または登録時の設定が一致しません' }
     }
-    finally {
-        try {
-            if ($backup -and (Test-Path -LiteralPath $backup)) {
-                Copy-Item -LiteralPath $backup -Destination $realConfig -Force
-                Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
-            }
-            elseif (-not $hadRealConfig) {
-                # 元々 config が無かった場合は一時 config を消す
-                Remove-Item -LiteralPath $realConfig -Force -ErrorAction SilentlyContinue
-            }
-        } catch { }
-        $env:PCCTL_KEY_FILE = $null
-        $env:PCCTL_TOKEN_FILE = $null
-    }
+    $r = Invoke-Captured -FilePath (Get-ExePath 'pcagent.exe') -ArgumentList @('admin', 'revoke', '--data-dir', $Config['DATA_DIR'], $OldKeyId)
+    return [pscustomobject]@{ Ok = ($r.ExitCode -eq 0); Message = "旧鍵の失効処理（exit $($r.ExitCode)）" }
 }
 
 # ---------------------------------------------------------------- AI への引き継ぎ文言
