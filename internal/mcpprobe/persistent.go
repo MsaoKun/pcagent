@@ -2,6 +2,7 @@ package mcpprobe
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -78,8 +79,8 @@ func (s diskState) validate(resource string) error {
 	return nil
 }
 
-// Persistent adapts the tested protocol implementation without adding any
-// production PC tools. Every state transaction rereads the same local store;
+// Persistent adapts the tested protocol implementation. Every state
+// transaction rereads the same local store;
 // admin and HTTP therefore observe revocation across process boundaries.
 type Persistent struct {
 	p *Probe
@@ -88,6 +89,7 @@ type Persistent struct {
 	slots chan struct{}
 	closed atomic.Bool
 	serverLock string
+	invoke func(*http.Request, Invocation) Result
 	// Optional write hook is private; tests inject a failed commit before an HTTP response.
 	writeState func([]byte) error
 	// Browser state is deliberately absent from oauth.json. Only the
@@ -199,6 +201,21 @@ func NewPersistent(public,dir string)(*Persistent,error){
 	})
 	if err!=nil{s.Close();return nil,err};return s,nil
 }
+// NewPersistentWithTools enables an explicit, immutable tool catalog. Older
+// probe-only grants still cannot access the catalog; new consent is required.
+func NewPersistentWithTools(public,dir string,tools []Tool,invoke func(*http.Request,Invocation) Result)(*Persistent,error){
+	if len(tools)==0 || invoke==nil{return nil,errors.New("missing operation catalog")}
+	seen:=map[string]bool{"check_connection":true}
+	for _,tool:=range tools{
+		normalized,ok:=normalizeScope(tool.RequiredScope,"")
+		if tool.Name=="" || seen[tool.Name] || !ok || normalized!=tool.RequiredScope{return nil,errors.New("invalid operation catalog")}
+		seen[tool.Name]=true
+	}
+	s,err:=NewPersistent(public,dir);if err!=nil{return nil,err}
+	s.p.tools=append([]Tool(nil),tools...)
+	s.invoke=invoke
+	return s,nil
+}
 func (s *Persistent) Close(){
 	if s.closed.Swap(true){return}
 	s.mu.Lock();defer s.mu.Unlock()
@@ -228,11 +245,14 @@ func (s *Persistent) ServeHTTP(w http.ResponseWriter,r *http.Request){
 	rc:=http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Now().Add(10*time.Second))
 	defer rc.SetReadDeadline(time.Time{})
-	if r.ContentLength>32<<10{fail(w,413,"body_too_large");return}
-	body,err:=io.ReadAll(http.MaxBytesReader(w,r.Body,32<<10))
+	limit:=s.p.bodyLimit(r.URL.Path)
+	if r.ContentLength>limit{fail(w,413,"body_too_large");return}
+	body,err:=io.ReadAll(http.MaxBytesReader(w,r.Body,limit))
 	if err!=nil{fail(w,400,"invalid_request");return}
 	r.Body=io.NopCloser(bytes.NewReader(body))
 	b:=&bufferedResponse{header:make(http.Header)}
+	var deferred *deferredCall
+	r=r.WithContext(context.WithValue(r.Context(),deferredKey{},&deferred))
 	err=s.transact(false,true,func(){s.p.ServeHTTP(b,r)})
 	if err!=nil{
 		// Do not emit the buffered token, callback URL or success response
@@ -243,6 +263,16 @@ func (s *Persistent) ServeHTTP(w http.ResponseWriter,r *http.Request){
 		fail(w,503,"store_unavailable");return
 	}
 	for k,v:=range b.header{w.Header()[k]=v}
+	if deferred!=nil{
+		// Do not run filesystem operations or acquire server lifecycle locks
+		// while the OAuth store lock is held. This matches REST's per-request
+		// authentication: revocation rejects subsequent requests, not work
+		// already admitted.
+		if s.closed.Load() || s.invoke==nil{fail(w,503,"closed");return}
+		result:=s.invoke(r,deferred.call)
+		toolResult(w,deferred.id,result.Text,result.IsError)
+		return
+	}
 	if b.status==0{b.status=200}
 	w.WriteHeader(b.status);_,_=w.Write(b.body.Bytes())
 }

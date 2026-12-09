@@ -102,7 +102,7 @@ func serveWithContext(ctx context.Context, args []string) error {
 	installDir := fs.String("install-dir", defaultInstallDir(), "protected directory (file ops under it are rejected)")
 	timeout := fs.Int("timeout", 300, "default exec timeout (seconds)")
 	maxJobs := fs.Int("max-jobs", 4, "max concurrent exec jobs")
-	mcpURL := fs.String("mcp-public-url", "", "opt in to read-only MCP/OAuth at exact HTTPS origin; default disabled")
+	mcpURL := fs.String("mcp-public-url", "", "opt in to MCP remote operations at exact HTTPS origin; default disabled; local consent required")
 	if runtime.GOOS != "windows" {
 		// Sensible defaults for local Linux testing.
 		fs.Lookup("data-dir").DefValue = "./pcagent-data"

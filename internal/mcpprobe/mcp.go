@@ -25,9 +25,10 @@ func (p *Probe) mcp(w http.ResponseWriter,r *http.Request) {
 	if len(r.Header.Values("Authorization"))!=1 || len(a)!=2 || !strings.EqualFold(a[0],"Bearer"){p.event("mcp","missing_auth","","","");p.unauthorized(w);return}
 	t,ok:=p.access[hash(a[1])];g,valid:=p.grants[t.Grant]
 	if !ok || !valid || g.Revoked || g.Resource!=p.resource{p.event("mcp","invalid_auth","","","");p.unauthorized(w);return}
-	// The only tool is read-only. A write-only token does not authorize it;
-	// even dual-scope tokens cannot access any PC operation.
-	if !scopeSubset(scope,t.Scope) || !scopeSubset(t.Scope,g.Scope){
+	// A pre-integration grant must never gain operation access through an
+	// upgrade. Probe-only grants retain their original read-only behavior.
+	operations:=g.Operations && len(p.tools)>0
+	if !scopeSubset(t.Scope,g.Scope) || (!operations && !scopeSubset(scope,t.Scope)){
 		p.event("mcp","insufficient_scope",g.Client,"",t.Grant)
 		w.Header().Set("WWW-Authenticate",`Bearer error="insufficient_scope", scope="mcp:read"`)
 		fail(w,403,"insufficient_scope");return
@@ -49,20 +50,47 @@ func (p *Probe) mcp(w http.ResponseWriter,r *http.Request) {
 		if json.Unmarshal(q.Params,&v)!=nil || v.Version==""{rpcError(w,q.ID,-32602,"Invalid params");return}
 		version:=v.Version;if !supported(version){version=protocol}
 		p.event("mcp_initialize","ok",g.Client,"",t.Grant)
-		rpcResult(w,q.ID,map[string]any{"protocolVersion":version,"capabilities":map[string]any{"tools":map[string]any{}},"serverInfo":map[string]string{"name":"pcagent-mcp-probe","version":"0.1.0"},"instructions":"Read-only connection test with synthetic data. No access to files, PC state, or commands."})
+		name,instructions:="pcagent-mcp-probe","Read-only connection test with synthetic data. No access to files, PC state, or commands."
+		if operations{name="pcagent";instructions="Authorized remote PC operations. Commands run as the server account. Mutating tools may change the host; respect user consent and client tool policies. Exec submits an asynchronous job; use the same job_id for retries and poll its status."}
+		rpcResult(w,q.ID,map[string]any{"protocolVersion":version,"capabilities":map[string]any{"tools":map[string]any{}},"serverInfo":map[string]string{"name":name,"version":"0.1.0"},"instructions":instructions})
 	case "ping":rpcResult(w,q.ID,map[string]any{})
 	case "tools/list":
 		p.event("mcp_tools_list","ok",g.Client,"",t.Grant)
-		rpcResult(w,q.ID,map[string]any{"tools":[]any{map[string]any{
-			"name":"check_connection","description":"Verify the authorized test connection. Returns a fixed synthetic result without accessing the PC.",
-			"inputSchema":map[string]any{"type":"object","properties":map[string]any{},"additionalProperties":false},
-			"annotations":map[string]any{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
-		}}})
+		tools:=[]Tool{}
+		if scopeSubset(scope,t.Scope){tools=append(tools,probeTool())}
+		if operations{for _,tool:=range p.tools{if scopeSubset(tool.RequiredScope,t.Scope){tools=append(tools,tool)}}}
+		rpcResult(w,q.ID,map[string]any{"tools":tools})
 	case "tools/call":
-		var v struct{Name string `json:"name"`;Arguments map[string]json.RawMessage `json:"arguments"`}
-		if json.Unmarshal(q.Params,&v)!=nil || v.Name!="check_connection" || len(v.Arguments)!=0{p.event("mcp_tools_call","rejected",g.Client,"",t.Grant);rpcError(w,q.ID,-32602,"Invalid tool or arguments");return}
-		p.event("mcp_tools_call","ok",g.Client,"",t.Grant)
-		rpcResult(w,q.ID,map[string]any{"content":[]any{map[string]string{"type":"text","text":"pcagent MCP probe: connection OK (synthetic read-only result)"}},"isError":false})
+		var v struct{Name string `json:"name"`;Arguments json.RawMessage `json:"arguments"`}
+		if json.Unmarshal(q.Params,&v)!=nil{
+			p.event("mcp_tools_call","rejected",g.Client,"",t.Grant);rpcError(w,q.ID,-32602,"Invalid tool or arguments");return
+		}
+		if len(v.Arguments)==0{v.Arguments=json.RawMessage("{}")}
+		var args map[string]json.RawMessage
+		if len(v.Arguments)>MaxOperationArguments || json.Unmarshal(v.Arguments,&args)!=nil || args==nil{
+			p.event("mcp_tools_call","rejected",g.Client,"",t.Grant);rpcError(w,q.ID,-32602,"Invalid tool or arguments");return
+		}
+		if v.Name=="check_connection" && len(args)==0 && scopeSubset(scope,t.Scope){
+			p.event("mcp_tools_call","ok",g.Client,"",t.Grant)
+			toolResult(w,q.ID,"pcagent MCP probe: connection OK (synthetic read-only result)",false)
+			return
+		}
+		if operations{
+			for _,tool:=range p.tools{
+				if tool.Name!=v.Name{continue}
+				if !scopeSubset(tool.RequiredScope,t.Scope){
+					p.event("mcp_tools_call","insufficient_scope",g.Client,"",t.Grant)
+					rpcError(w,q.ID,-32602,"Insufficient scope");return
+				}
+				slot,ok:=r.Context().Value(deferredKey{}).(**deferredCall)
+				if !ok || slot==nil{rpcError(w,q.ID,-32603,"Operation transport unavailable");return}
+				// Only trusted, in-process code sees the authenticated principal.
+				// Dispatch occurs after the OAuth transaction has committed.
+				*slot=&deferredCall{id:q.ID,call:Invocation{Name:tool.Name,Arguments:v.Arguments,GrantID:t.Grant,ClientID:g.Client}}
+				p.event("mcp_tools_call","accepted",g.Client,"",t.Grant);return
+			}
+		}
+		p.event("mcp_tools_call","rejected",g.Client,"",t.Grant);rpcError(w,q.ID,-32602,"Invalid tool or arguments")
 	default:rpcError(w,q.ID,-32601,"Method not found")
 	}
 }
