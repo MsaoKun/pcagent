@@ -217,7 +217,7 @@ function Get-KeyInfoPath {
 # key-info.txt を読む。戻り値: CREDENTIAL_ID / EXPIRES
 function Read-KeyInfo {
     $path = Get-KeyInfoPath
-    $info = [ordered]@{ CREDENTIAL_ID = ''; EXPIRES = '' }
+    $info = [ordered]@{ CREDENTIAL_ID = ''; EXPIRES = ''; LINK_FOLDER = '' }
     if (-not (Test-Path -LiteralPath $path)) { return $info }
     $lines = @()
     try { $lines = @(Read-TextLines -Path $path) } catch { $lines = @() }
@@ -225,6 +225,7 @@ function Read-KeyInfo {
         $t = $line.Trim()
         if ($t -match '^CREDENTIAL_ID\s*=\s*(.+)$') { $info['CREDENTIAL_ID'] = $Matches[1].Trim() }
         if ($t -match '^EXPIRES\s*=\s*(.+)$')       { $info['EXPIRES']       = $Matches[1].Trim() }
+        if ($t -match '^LINK_FOLDER\s*=\s*(.+)$')   { $info['LINK_FOLDER']   = $Matches[1].Trim() }
     }
     return $info
 }
@@ -238,7 +239,7 @@ function Write-KeyInfo {
     $dir = $Config['KEY_DIR']
     if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
     $path = Join-Path $dir 'key-info.txt'
-    $text = "CREDENTIAL_ID=$CredentialId`nEXPIRES=$Expires`n"
+    $text = "CREDENTIAL_ID=$CredentialId`nEXPIRES=$Expires`nLINK_FOLDER=$($Config['KEY_FOLDER'])`n"
     $temp = Join-Path $dir ('.key-info-' + [guid]::NewGuid().ToString('N'))
     $backup = $temp + '.bak'
     try {
@@ -426,11 +427,12 @@ function Wait-PcagentRuntime {
 }
 
 function Start-PcagentServer {
+    param([switch]$KeepFunnelOff)
     $cfg = Get-PcagentConfig
     $pcagent = Get-ExePath 'pcagent.exe'
     $state = Get-PcagentRuntimeState
     $funnel = Get-TailscaleFunnelState
-    if ($funnel -in @('unknown','occupied')) { return [pscustomobject]@{ Ok = $false; Message = 'Funnel 443 の状態が不明、または他用途で使用中です' } }
+    if ($funnel -in @('unknown','occupied') -or ($KeepFunnelOff -and $funnel -ne 'off')) { return [pscustomobject]@{ Ok = $false; Message = 'Funnel 443 の状態が不明、または期待した状態ではありません' } }
     if (-not $state.Running) {
         if (-not $state.Stopped) { return [pscustomobject]@{ Ok = $false; Message = '既存プロセス・ポートの状態を確認してください' } }
         if (-not (Test-Path -LiteralPath $pcagent)) { return [pscustomobject]@{ Ok = $false; Message = 'pcagent.exe が見つかりません' } }
@@ -440,6 +442,7 @@ function Start-PcagentServer {
         $state = Wait-PcagentRuntime -WantRunning $true
         if (-not $state.Running) { return [pscustomobject]@{ Ok = $false; Message = '起動確認に失敗（プロセスまたは HTTP 応答なし）' } }
     }
+    if ($KeepFunnelOff) { return [pscustomobject]@{ Ok = ((Get-TailscaleFunnelState) -eq 'off'); Message = 'ローカル起動・Funnel オフを確認' } }
     if ($funnel -ne 'on') {
         $ts = Get-Command tailscale.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $ts) { return [pscustomobject]@{ Ok = $false; Message = 'サーバー起動済み、tailscale.exe がありません' } }
@@ -651,11 +654,8 @@ function Get-PcagentConnections {
 
 # ---------------------------------------------------------------- 初期化
 function Get-PcagentIsFirstRun {
-    # data が無い、または key-info.txt が無い ＝ 初回
     $cfg = Get-PcagentConfig
-    $hasData = Test-Path -LiteralPath $cfg['DATA_DIR']
-    $hasKey  = Test-Path -LiteralPath (Get-KeyInfoPath)
-    return (-not $hasData -or -not $hasKey)
+    return (-not (Test-Path -LiteralPath (Join-Path $cfg['DATA_DIR'] 'credentials.json')) -and -not (Test-Path -LiteralPath (Get-KeyInfoPath)))
 }
 
 function Initialize-Pcagent {
@@ -692,7 +692,7 @@ function Invoke-InitializePcagentInternal {
 
     # 2) gen-key
     try { $keyDir = New-PcagentKeyStage -Config $Config } catch { return [pscustomobject]@{ Ok = $false; Message = '鍵の一時フォルダを作成できません。keys\.new / .old を確認してください' } }
-    $r = Invoke-Captured -FilePath $pcctl -ArgumentList @('gen-key', '--out', $keyDir)
+    $r = Invoke-Captured -FilePath $pcctl -ArgumentList @('gen-key', '--out', $keyDir, '--expires', "${Expires}T00:00:00Z")
     if ($r.ExitCode -ne 0) {
         return [pscustomobject]@{ Ok = $false; Message = "gen-key に失敗しました（exit $($r.ExitCode)）" }
     }
@@ -797,6 +797,7 @@ function Assert-PcagentVmLayout {
 function New-PcagentKeyStage {
     param([hashtable]$Config)
     Assert-PcagentVmLayout -Config $Config
+    if (Test-Path -LiteralPath (Join-Path $Config['KEY_DIR'] 'rotation-pending.json')) { throw 'Finish the previous rotation first.' }
     $stage = Join-Path $Config['KEY_DIR'] '.new'
     if (Test-Path -LiteralPath $stage) { throw 'KEY_DIR\.new remains from a previous attempt; inspect it before retrying.' }
     [void](New-Item -ItemType Directory -Path $stage -Force)
@@ -906,7 +907,7 @@ function Update-PcagentKey {
     try {
         $tmpDir = New-PcagentKeyStage -Config $cfg
         # 手順2: gen-key を一時フォルダへ
-        $r = Invoke-Captured -FilePath $pcctl -ArgumentList @('gen-key', '--out', $tmpDir)
+        $r = Invoke-Captured -FilePath $pcctl -ArgumentList @('gen-key', '--out', $tmpDir, '--expires', "${NewExpiresDate}T00:00:00Z")
         if ($r.ExitCode -ne 0) {
             return [pscustomobject]@{ Ok = $false; Message = "新しい鍵の生成に失敗しました（exit $($r.ExitCode)）" }
         }
@@ -946,6 +947,8 @@ function Update-PcagentKey {
         }
 
         # 手順5: 検証済みの3点を VM_KEYS_DIR へ公開。管理情報は KEY_DIR。
+        $pending = @{ OldId=$oldId; NewId=$newId; Config=$cfg; Expires=$NewExpiresDate } | ConvertTo-Json -Depth 5 -Compress
+        [IO.File]::WriteAllText((Join-Path $cfg['KEY_DIR'] 'rotation-pending.json'), $pending, (New-Object Text.UTF8Encoding($false)))
         Publish-PcagentVmKeys -Config $cfg -Stage $tmpDir -CredentialId $newId -Expires $NewExpiresDate
 
         # 手順6: 画面表示用の文言
@@ -1032,6 +1035,135 @@ function Test-PcagentConnectionWithTmpKey {
     return [pscustomobject]@{ Ok = $r.Verified; Message = $r.Message }
 }
 
+# Local administrative inspection never sends secrets to the network.
+function Get-PcagentFolderLink {
+    param([hashtable]$Config, [switch]$Register, [string]$Expires, [string]$PreviousId, [string]$ExpectedId, [switch]$AllowLegacy)
+    try {
+        $folder = Resolve-ScriptPath $Config['KEY_FOLDER']
+        if (-not $folder -or $folder -match '[#"\r\n]') { throw 'invalid folder' }
+        foreach ($name in @('KEY_DIR','DATA_DIR','VM_KEYS_DIR')) {
+            if ($Config[$name] -and ((Test-PcagentPathWithin $folder $Config[$name]) -or
+                (Test-PcagentPathWithin $Config[$name] $folder))) { throw 'overlap' }
+        }
+        $key = Join-Path $folder 'client.key'
+        $token = Join-Path $folder 'token'
+        if (-not (Test-Path -LiteralPath $key -PathType Leaf) -or -not (Test-Path -LiteralPath $token -PathType Leaf)) {
+            return [pscustomobject]@{ Ok=$false; Missing=$true; Message='鍵フォルダに client.key と token が必要です。現在の登録を維持します' }
+        }
+        $args = @('admin','link-key','--data-dir',$Config['DATA_DIR'],'--key-file',$key,'--token-file',$token)
+        if ($Register) {
+            $args += @('--expires',$Expires,'--expected-id',$ExpectedId)
+            if ($PreviousId) { $args += @('--replace-id',$PreviousId) }
+            if ($AllowLegacy) { $args += '--allow-legacy' }
+        } else { $args += '--check' }
+        $r = Invoke-Captured -FilePath (Get-ExePath 'pcagent.exe') -ArgumentList $args
+        if ($r.ExitCode -ne 0) {
+            return [pscustomobject]@{ Ok=$false; Missing=$false; Message='鍵の確認・登録に失敗しました（同期中、形式不正、失効・期限切れ、登録競合の可能性）。現在の状態を確認してください' }
+        }
+        $x = ConvertFrom-Json -InputObject $r.Output -ErrorAction Stop
+        if ($x.credential_id -notmatch '^[a-f0-9]{16}$' -or $x.state -notin @('new','legacy','registered','switched') -or
+            ($Register -and $x.state -notin @('registered','switched'))) { throw 'invalid result' }
+        $date = ''
+        if ($x.expires_at) { $date = ([DateTimeOffset]::Parse($x.expires_at)).UtcDateTime.ToString('yyyy-MM-dd') }
+        return [pscustomobject]@{ Ok=$true; Missing=$false; State=$x.state; KeyId=$x.credential_id; Expires=$date; Message='鍵フォルダを確認しました' }
+    } catch { return [pscustomobject]@{ Ok=$false; Missing=$false; Message='鍵フォルダを確認できませんでした' } }
+}
+
+function Test-PcagentRotationPending {
+    param([hashtable]$Config)
+    foreach ($name in @('.new','.old','rotation-pending.json')) {
+        if (Test-Path -LiteralPath (Join-Path $Config['KEY_DIR'] $name)) { return $true }
+    }
+    return $false
+}
+
+function Get-PcagentPendingRotation {
+    $cfg = Get-PcagentConfig
+    $path = Join-Path $cfg['KEY_DIR'] 'rotation-pending.json'
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    try {
+        $x = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path)) -ErrorAction Stop
+        $snapshot = @{}
+        foreach ($property in $x.Config.PSObject.Properties) { $snapshot[$property.Name] = [string]$property.Value }
+        if ($x.OldId -notmatch '^[a-f0-9]{16}$' -or $x.NewId -notmatch '^[a-f0-9]{16}$' -or
+            $x.OldId -eq $x.NewId -or $x.NewId -ne (Read-KeyInfo)['CREDENTIAL_ID'] -or
+            -not (Test-PcagentRotationTarget -Config $cfg -RotationConfig $snapshot)) { return $null }
+        return [pscustomobject]@{ OldId=$x.OldId; NewId=$x.NewId; Expires=$x.Expires; RotationConfig=$snapshot }
+    } catch { return $null }
+}
+
+function Get-PcagentLinkStatus {
+    $cfg = Get-PcagentConfig
+    if (Test-PcagentRotationPending -Config $cfg) { return [pscustomobject]@{ State='pending'; Message='ローカルの鍵更新が未完了です。コピー・旧鍵失効を先に完了してください' } }
+    $probe = Get-PcagentFolderLink -Config $cfg
+    if (-not $probe.Ok) { return [pscustomobject]@{ State='warning'; Message=$probe.Message } }
+    $old = Read-KeyInfo
+    if ($probe.State -eq 'registered' -and $probe.KeyId -ceq $old['CREDENTIAL_ID'] -and
+        $probe.Expires -eq $old['EXPIRES'] -and (-not $old['LINK_FOLDER'] -or $old['LINK_FOLDER'] -eq $cfg['KEY_FOLDER'])) {
+        return [pscustomobject]@{ State='matched'; Message='鍵フォルダ・登録一致' }
+    }
+    if ($probe.State -eq 'legacy') {
+        return [pscustomobject]@{ State='legacy'; Message='未登録の旧形式の鍵です。ペアを自動検証できないため、保存・リンクで明示的に取り込んでください' }
+    }
+    return [pscustomobject]@{ State='changed'; Message='鍵フォルダの変更を検出しました'; Folder=$cfg['KEY_FOLDER']; KeyId=$probe.KeyId; Expires=$probe.Expires }
+}
+
+function Invoke-PcagentFolderRelink {
+    param([string]$Folder, [string]$ExpiresDate, [string]$CommonPath, [switch]$AllowLegacy, [string]$ExpectedId)
+    $phase = '事前確認'
+    $switched = $false
+    try {
+        $cfg = Get-PcagentConfig
+        $next = $cfg.Clone()
+        $next['KEY_FOLDER'] = Resolve-ScriptPath $Folder
+        if (Test-PcagentRotationPending -Config $cfg) { throw 'rotation pending' }
+        $probe = Get-PcagentFolderLink -Config $next
+        if (-not $probe.Ok) { return $probe }
+        if ($ExpectedId -and $ExpectedId -cne $probe.KeyId) { throw 'candidate changed' }
+        if ($probe.State -eq 'legacy' -and -not $AllowLegacy) {
+            return [pscustomobject]@{ Ok=$false; Message='未登録の旧形式の鍵は自動取り込みできません。同期完了を確認し、明示的に保存・リンクしてください' }
+        }
+        $old = Read-KeyInfo
+        if ($cfg['KEY_FOLDER'] -eq $next['KEY_FOLDER'] -and $probe.State -eq 'registered' -and
+            $probe.KeyId -ceq $old['CREDENTIAL_ID'] -and $probe.Expires -eq $old['EXPIRES'] -and
+            (-not $old['LINK_FOLDER'] -or $old['LINK_FOLDER'] -eq $next['KEY_FOLDER'])) {
+            # Adopt metadata for a legacy existing link without restarting.
+            if (-not $old['LINK_FOLDER']) { Write-KeyInfo -CredentialId $probe.KeyId -Expires $probe.Expires -Config $next }
+            return [pscustomobject]@{ Ok=$true; Message='現在の鍵は登録済みです（期限変更・再起動なし）' }
+        }
+        $state = Get-PcagentRuntimeState
+        if (-not $state.Running -and -not $state.Stopped) { throw 'runtime unknown' }
+        $funnel = Get-TailscaleFunnelState
+        if ($funnel -notin @('on','off') -or ($state.Stopped -and $funnel -eq 'on')) { throw 'publication unknown' }
+        $phase = '旧鍵失効・新鍵登録'
+        $expiry = ([datetime]::ParseExact($ExpiresDate,'yyyy-MM-dd',$null)).ToString('yyyy-MM-dd') + 'T00:00:00Z'
+        $linked = Get-PcagentFolderLink -Config $next -Register -Expires $expiry -PreviousId $old['CREDENTIAL_ID'] -ExpectedId $probe.KeyId -AllowLegacy:$AllowLegacy
+        if (-not $linked.Ok) { return $linked }
+        $switched = $true
+        # Revocation is permanent. Never roll back to the old credential.
+        $phase = '設定保存'
+        Write-KeyInfo -CredentialId $linked.KeyId -Expires $linked.Expires -Config $next
+        Set-PcagentConfigFile -Config $next
+        if ($state.Running) {
+            $phase = '停止'
+            if (-not (Invoke-PcagentStopProcess -CommonPath $CommonPath).Ok) { throw 'stop failed' }
+            $phase = 'ローカル再起動'
+            if (-not (Start-PcagentServer -KeepFunnelOff).Ok) { throw 'start failed' }
+            $phase = '認証確認'
+            if (-not (Test-PcagentKeyConnection -KeyDirectory $next['KEY_FOLDER'] -Config $next -ExpectedKeyId $linked.KeyId).Verified) { throw 'verify failed' }
+            if ($funnel -eq 'on') {
+                $phase = 'Funnel 復旧'
+                if (-not (Start-PcagentServer).Ok) { throw 'publication failed' }
+            }
+        }
+        $mode = if ($state.Running) { '再起動・認証確認済み' } else { '停止状態を維持。次回起動時に認証確認します' }
+        return [pscustomobject]@{ Ok=$true; Message="鍵リンク完了（ID: $($linked.KeyId)、期限 $($linked.Expires)）。旧リンクの鍵は切替時に失効。$mode" }
+    } catch {
+        $message = if ($switched) { '鍵の切替は実行済みです。旧鍵を再有効化せず、ローカルで設定・起動状態を確認してください' } else { '鍵の切替前に失敗しました。現在の登録を確認してください' }
+        return [pscustomobject]@{ Ok=$false; Message="鍵リンクの$phase に失敗しました。$message" }
+    }
+}
+
 # ---------------------------------------------------------------- 失効確認
 function Test-PcagentDriveKey {
     param(
@@ -1052,7 +1184,7 @@ function Test-PcagentDriveKey {
 function Test-PcagentRotationTarget {
     param([hashtable]$Config, [hashtable]$RotationConfig)
     if (-not $Config -or -not $RotationConfig) { return $false }
-    foreach ($name in @('DATA_DIR','KEY_DIR','VM_KEYS_DIR','LISTEN')) {
+    foreach ($name in @('DATA_DIR','KEY_DIR','VM_KEYS_DIR','LISTEN','KEY_FOLDER')) {
         if (-not $Config[$name] -or $Config[$name] -ne $RotationConfig[$name]) { return $false }
     }
     return $true
@@ -1071,7 +1203,11 @@ function Revoke-PcagentOldKey {
     $r = Invoke-Captured -FilePath (Get-ExePath 'pcagent.exe') -ArgumentList @('admin', 'revoke', '--data-dir', $Config['DATA_DIR'], $OldKeyId)
     $message = "旧鍵の失効処理（exit $($r.ExitCode)）"
     if ($r.ExitCode -eq 0) {
-        try { Clear-PcagentVmKeyBackup -Config $Config }
+        try {
+            Clear-PcagentVmKeyBackup -Config $Config
+            $pending = Join-Path $Config['KEY_DIR'] 'rotation-pending.json'
+            if (Test-Path -LiteralPath $pending) { Remove-Item -LiteralPath $pending -Force -ErrorAction Stop }
+        }
         catch { $message += ' / 退避ファイルの削除に失敗しました（KEY_DIR\.old を確認）' }
     }
     return [pscustomobject]@{ Ok = ($r.ExitCode -eq 0); Message = $message }
