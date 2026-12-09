@@ -30,9 +30,10 @@ $script:CommonPath = Join-Path $PSScriptRoot 'pcagent-common.ps1'
 # ---------------------------------------------------------------- ウィンドウ
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'pcagent'
-$form.ClientSize = New-Object System.Drawing.Size(540, 600)
+$form.ClientSize = New-Object System.Drawing.Size(540, 730)
 $form.StartPosition = 'CenterScreen'
-$form.FormBorderStyle = 'FixedSingle'
+$form.FormBorderStyle = 'Sizable'
+$form.AutoScroll = $true
 $form.MaximizeBox = $false
 
 # アイコン（pcagent.ico があれば）。無くても動く。
