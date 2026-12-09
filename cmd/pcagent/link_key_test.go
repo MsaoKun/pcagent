@@ -30,7 +30,7 @@ func TestLinkKeyPreservesRegistration(t *testing.T) {
 	if err := run("--check"); err != nil { t.Fatal(err) }
 	if _, err := os.Stat(dir); !os.IsNotExist(err) { t.Fatal("check created store") }
 	exp := time.Now().Add(48*time.Hour).UTC().Format(time.RFC3339)
-	if err := run("--expires", exp); err != nil { t.Fatal(err) }
+	if err := run("--expires", exp, "--allow-legacy"); err != nil { t.Fatal(err) }
 	st, err := store.Open(dir)
 	if err != nil { t.Fatal(err) }
 	id := auth.CredentialID(pub)

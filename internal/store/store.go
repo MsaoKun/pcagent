@@ -88,6 +88,9 @@ func (s *Store) loadCreds() (*credFile, error) {
 func (s *Store) PutCredential(c proto.Credential) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unlock, err := s.credentialWriteLock()
+	if err != nil { return err }
+	defer unlock()
 	cf, err := s.loadCreds()
 	if err != nil {
 		return err
@@ -112,26 +115,63 @@ func (s *Store) PutCredential(c proto.Credential) error {
 	return atomicWrite(s.credPath(), b)
 }
 
-// InsertCredential adds a new credential without replacing an existing ID or token.
-// Local admin writers must be serialized by their caller across processes.
-func (s *Store) InsertCredential(c proto.Credential) error {
+// Serialize local admin writes across processes. A stale lock after a crash
+// fails closed; inspect the store and remove it manually when no writer exists.
+func (s *Store) credentialWriteLock() (func(), error) {
+	path := s.credPath() + ".lock"
+	if err := os.Mkdir(path, 0700); err != nil {
+		return nil, fmt.Errorf("credential store busy or lock unavailable")
+	}
+	return func() { _ = os.Remove(path) }, nil
+}
+
+// SwitchCredential checks and replaces the credential document as one write.
+// Without a known previous ID, never guess which other enabled key to revoke.
+func (s *Store) SwitchCredential(candidate proto.Credential, previous string) (proto.Credential, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unlock, err := s.credentialWriteLock()
+	if err != nil { return proto.Credential{}, false, err }
+	defer unlock()
 	cf, err := s.loadCreds()
-	if err != nil {
-		return err
-	}
-	for _, existing := range cf.Credentials {
-		if existing.CredentialID == c.CredentialID || existing.TokenHash == c.TokenHash {
-			return fmt.Errorf("credential already registered")
+	if err != nil { return proto.Credential{}, false, err }
+	target, old := -1, -1
+	for i, c := range cf.Credentials {
+		if c.CredentialID == previous { old = i }
+		if c.CredentialID == candidate.CredentialID {
+			if target >= 0 || c.PublicKey != candidate.PublicKey || c.TokenHash != candidate.TokenHash {
+				return proto.Credential{}, false, fmt.Errorf("credential conflict")
+			}
+			exp, err := time.Parse(time.RFC3339, c.ExpiresAt)
+			if err != nil || !c.Enabled || !time.Now().Before(exp) { return proto.Credential{}, false, fmt.Errorf("candidate disabled or expired") }
+			target = i
+		} else if c.TokenHash == candidate.TokenHash {
+			return proto.Credential{}, false, fmt.Errorf("token conflict")
 		}
 	}
-	cf.Credentials = append(cf.Credentials, c)
-	b, err := json.MarshalIndent(cf, "", "  ")
-	if err != nil {
-		return err
+	if previous == "" || old < 0 {
+		for _, c := range cf.Credentials {
+			if c.Enabled && c.CredentialID != candidate.CredentialID {
+				return proto.Credential{}, false, fmt.Errorf("current credential unknown; explicit recovery required")
+			}
+		}
 	}
-	return atomicWrite(s.credPath(), b)
+	changed := false
+	if old >= 0 && old != target && cf.Credentials[old].Enabled {
+		cf.Credentials[old].Enabled = false
+		changed = true
+	}
+	if target < 0 {
+		cf.Credentials = append(cf.Credentials, candidate)
+		target = len(cf.Credentials)-1
+		changed = true
+	}
+	actual := cf.Credentials[target]
+	if !changed { return actual, false, nil }
+	b, err := json.MarshalIndent(cf, "", "  ")
+	if err != nil { return proto.Credential{}, false, err }
+	if err := atomicWrite(s.credPath(), b); err != nil { return proto.Credential{}, false, err }
+	return actual, true, nil
 }
 
 // ListCredentials returns all credentials.
@@ -169,6 +209,9 @@ func (s *Store) FindCredential(idOrTokenHash string) (*proto.Credential, error) 
 func (s *Store) SetCredentialEnabled(id string, enabled bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unlock, err := s.credentialWriteLock()
+	if err != nil { return err }
+	defer unlock()
 	cf, err := s.loadCreds()
 	if err != nil {
 		return err
@@ -190,6 +233,9 @@ func (s *Store) SetCredentialEnabled(id string, enabled bool) error {
 func (s *Store) DeleteCredential(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unlock, err := s.credentialWriteLock()
+	if err != nil { return err }
+	defer unlock()
 	cf, err := s.loadCreds()
 	if err != nil {
 		return err
