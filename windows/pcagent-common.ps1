@@ -73,6 +73,7 @@ function Get-PcagentConfig {
         KEY_FOLDER  = 'pcagent-keys'
         LISTEN      = $script:PcagentDefaultListen
         FUNNEL_URL  = ''
+        MCP_ENABLED = 'false'
     }
     $cfg = @{}
     foreach ($k in $defaults.Keys) { $cfg[$k] = [string]$defaults[$k] }
@@ -98,6 +99,7 @@ function Get-PcagentConfig {
                 'KEY_FOLDER'  { $cfg['KEY_FOLDER']  = $val }
                 'LISTEN'      { $cfg['LISTEN']      = $val }
                 'FUNNEL_URL'  { $cfg['FUNNEL_URL']  = $val }
+                'MCP_ENABLED' { if ($val -ieq 'true') { $cfg['MCP_ENABLED'] = 'true' } else { $cfg['MCP_ENABLED'] = 'false' } }
             }
         }
         # 保存済みの相対パスはスクリプトのフォルダ基準で解決する
@@ -126,7 +128,8 @@ function Initialize-PcagentConfigFile {
         @('VM_KEYS_DIR', (Join-Path $root 'vm-keys')),
         @('KEY_FOLDER', 'pcagent-keys'),
         @('LISTEN', $script:PcagentDefaultListen),
-        @('FUNNEL_URL', '')
+        @('FUNNEL_URL', ''),
+        @('MCP_ENABLED', 'false')
     )
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine('# pcagent 設定ファイル（1行に1項目: KEY=VALUE、# でコメント）')
@@ -151,7 +154,7 @@ function Set-PcagentConfigFile {
         [void]$sb.AppendLine('# 相対パスは、このスクリプトのあるフォルダを基準にします。')
         [void]$sb.AppendLine('# 変更したあと pcagent-gui.ps1 を再起動してください。')
     }
-    $order = @('INSTALL_DIR', 'DATA_DIR', 'KEY_DIR', 'VM_KEYS_DIR', 'KEY_FOLDER', 'LISTEN', 'FUNNEL_URL')
+    $order = @('INSTALL_DIR', 'DATA_DIR', 'KEY_DIR', 'VM_KEYS_DIR', 'KEY_FOLDER', 'LISTEN', 'FUNNEL_URL', 'MCP_ENABLED')
     $root = Get-ScriptRoot
     foreach ($k in $order) {
         if ($Config.ContainsKey($k)) {
@@ -198,7 +201,8 @@ function Invoke-Captured {
         [string[]]$ArgumentList = @(),
         [string]$WorkingDirectory = $null,
         [int]$TimeoutMs = 15000,
-        [hashtable]$EnvironmentOverrides = @{}
+        [hashtable]$EnvironmentOverrides = @{},
+        [switch]$Utf8Output
     )
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $FilePath
@@ -210,6 +214,10 @@ function Invoke-Captured {
     }
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    if ($Utf8Output) {
+        $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+    }
     $psi.CreateNoWindow = $true
     $p = New-Object System.Diagnostics.Process
     $p.StartInfo = $psi
@@ -403,8 +411,9 @@ function Get-TailscaleFunnelState {
 }
 
 function Get-FunnelUrl {
+    param([switch]$Actual)
     $cfg = Get-PcagentConfig
-    if ($cfg['FUNNEL_URL']) { return $cfg['FUNNEL_URL'] }
+    if (-not $Actual -and $cfg['FUNNEL_URL']) { return $cfg['FUNNEL_URL'] }
     $ts = Get-Command tailscale.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $ts) { return '' }
     try {
@@ -415,6 +424,91 @@ function Get-FunnelUrl {
         if ($dns) { return "https://$dns/" }
     } catch { }
     return ''
+}
+
+
+# ---------------------------------------------------------------- MCP (local administration only)
+# OAuth issuer must be the machine's actual Funnel HTTPS/443 origin, not a
+# manually overridden handoff URL. Never use a path or silently change ports.
+function Get-PcagentMcpOrigin {
+    param([string]$Url = (Get-FunnelUrl -Actual))
+    try {
+        if (-not $Url) { return '' }
+        $u = [uri]$Url
+        if (-not $u.IsAbsoluteUri -or $u.Scheme -ne 'https' -or $u.Port -ne 443 -or
+            $u.HostNameType -ne [UriHostNameType]::Dns -or -not $u.Host.EndsWith('.ts.net', [StringComparison]::OrdinalIgnoreCase) -or
+            $u.UserInfo -or $u.Query -or $u.Fragment -or $u.AbsolutePath -ne '/') { return '' }
+        return $u.GetLeftPart([UriPartial]::Authority)
+    } catch { return '' }
+}
+
+# Detect the actual enabled runtime rather than inferring it from settings.
+# Only the local listener is queried; no Funnel mutation or remote request.
+function Get-PcagentMcpView {
+    param([hashtable]$Config, $Runtime, [string]$Origin)
+    $configured = $Config['MCP_ENABLED'] -eq 'true'
+    $exists = Test-Path -LiteralPath (Join-Path $Config['DATA_DIR'] 'oauth.json') -PathType Leaf
+    $state = 'unknown'
+    if ($Runtime.Stopped) { $state = 'stopped' }
+    elseif ($Runtime.Running) {
+        $resp = $null
+        try {
+            $req = [Net.WebRequest]::Create("http://$($Config['LISTEN'])/.well-known/oauth-authorization-server")
+            $req.Method = 'GET'
+            $req.Proxy = $null
+            $req.AllowAutoRedirect = $false
+            $req.Timeout = 1500
+            $req.ReadWriteTimeout = 1500
+            try { $resp = $req.GetResponse() } catch [Net.WebException] { $resp = $_.Exception.Response }
+            if ($resp -and [int]$resp.StatusCode -eq 404) { $state = 'off' }
+            elseif ($resp -and [int]$resp.StatusCode -eq 200 -and $Origin) {
+                $reader = New-Object IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
+                try {
+                    $buf = New-Object char[] 8192
+                    $n = $reader.ReadBlock($buf, 0, $buf.Length)
+                    if ($n -gt 0 -and $n -lt $buf.Length) {
+                        $doc = (-join $buf[0..($n-1)]) | ConvertFrom-Json
+                        if ($doc.issuer -ceq $Origin -and $doc.registration_endpoint -ceq "$Origin/oauth/register") { $state = 'on' }
+                    }
+                } finally { $reader.Dispose() }
+            }
+        } catch { } finally { if ($resp) { $resp.Close() } }
+    }
+    return [pscustomobject]@{ Configured=[bool]$configured; State=$state; Origin=$Origin; StoreExists=[bool]$exists }
+}
+
+function Set-PcagentMcpEnabled {
+    param([bool]$Enabled)
+    # No automatic restart or modification of the existing start/stop path.
+    $runtime = Get-PcagentRuntimeState
+    if (-not $runtime.Stopped) { throw 'サーバーを停止してから MCP 設定を変更してください' }
+    if ($Enabled -and -not (Get-PcagentMcpOrigin)) { throw 'MCP 用の Funnel URL を取得できません' }
+    $cfg = Get-PcagentConfig
+    $cfg['MCP_ENABLED'] = if ($Enabled) { 'true' } else { 'false' }
+    Set-PcagentConfigFile -Config $cfg
+    return $cfg
+}
+
+function Invoke-PcagentMcpAdmin {
+    param([ValidateSet('open','close','list','approve','deny','revoke')][string]$Action,
+          [string]$Id = '', [hashtable]$Config = (Get-PcagentConfig),
+          [string]$Origin = (Get-PcagentMcpOrigin))
+    if (-not $Origin -or (Get-PcagentMcpOrigin -Url $Origin) -cne $Origin) { throw 'MCP の公開 URL を確認できません' }
+    if ($Action -in @('approve','deny')) {
+        if ($Id -cnotmatch '^req_[A-Za-z0-9_-]{43}$') { throw '認可リクエスト ID が不正です' }
+    } elseif ($Action -eq 'revoke') {
+        if ($Id -cnotmatch '^grant_[A-Za-z0-9_-]{43}$') { throw 'Grant ID が不正です' }
+    } elseif ($Id) { throw '不要な ID が指定されました' }
+    $argsList = @('admin','mcp','--data-dir',$Config['DATA_DIR'],'--public-url',$Origin,$Action)
+    if ($Id) { $argsList += $Id }
+    $r = Invoke-Captured -FilePath (Get-ExePath 'pcagent.exe') -ArgumentList $argsList -TimeoutMs 2000 -Utf8Output
+    if ($r.ExitCode -ne 0) { throw "MCP 管理処理を確認できません（exit $($r.ExitCode)）。状態・URL・アクセス権を確認し再試行してください" }
+    if ($Action -eq 'list') {
+        $json = $r.Output.Trim()
+        if (-not $json.StartsWith('[') -or -not $json.EndsWith(']')) { throw 'MCP 一覧の応答が不正です' }
+        return @(ConvertFrom-Json -InputObject $json -ErrorAction Stop)
+    }
+    return $r.Output.Trim()
 }
 
 function Get-PcagentRuntimeState {
@@ -434,9 +528,14 @@ function Get-PcagentSnapshot {
     $state = Get-PcagentRuntimeState
     $connections = if ($state.Stopped) { 'サーバー停止中（接続なし）' }
         else { Get-PcagentConnections }
+    $cfg = Get-PcagentConfig
+    $url = Get-FunnelUrl
+    $actual = if ($cfg['FUNNEL_URL']) { Get-FunnelUrl -Actual } else { $url }
+    $origin = Get-PcagentMcpOrigin -Url $actual
     return [pscustomobject]@{
         Runtime = $state; Funnel = (Get-TailscaleFunnelState)
-        Url = (Get-FunnelUrl); Connections = @($connections)
+        Url = $url; Connections = @($connections)
+        Mcp = (Get-PcagentMcpView -Config $cfg -Runtime $state -Origin $origin)
     }
 }
 
@@ -462,10 +561,19 @@ function Start-PcagentServer {
         if (-not $state.Stopped) { return [pscustomobject]@{ Ok = $false; Message = '既存プロセス・ポートの状態を確認してください' } }
         if (-not (Test-Path -LiteralPath $pcagent)) { return [pscustomobject]@{ Ok = $false; Message = 'pcagent.exe が見つかりません' } }
         $serveArgs = @('serve','--data-dir',$cfg['DATA_DIR'],'--listen',$cfg['LISTEN'],'--install-dir',$cfg['INSTALL_DIR'],'--timeout','300','--max-jobs','4')
+        if ($cfg['MCP_ENABLED'] -eq 'true') {
+            $origin = Get-PcagentMcpOrigin
+            if (-not $origin) { return [pscustomobject]@{ Ok=$false; Message='MCP 用の Funnel URL を取得できません。Tailscale を確認してください' } }
+            $serveArgs += @('--mcp-public-url', $origin)
+        }
         try { Start-Process -FilePath $pcagent -ArgumentList (Join-NativeArguments $serveArgs) -WorkingDirectory (Get-ScriptRoot) -WindowStyle Hidden }
         catch { return [pscustomobject]@{ Ok = $false; Message = 'pcagent.exe を起動できませんでした' } }
         $state = Wait-PcagentRuntime -WantRunning $true
         if (-not $state.Running) { return [pscustomobject]@{ Ok = $false; Message = '起動確認に失敗（プロセスまたは HTTP 応答なし）' } }
+    }
+    if ($cfg['MCP_ENABLED'] -eq 'true') {
+        $view = Get-PcagentMcpView -Config $cfg -Runtime $state -Origin (Get-PcagentMcpOrigin)
+        if ($view.State -ne 'on') { return [pscustomobject]@{ Ok=$false; Message='MCP の起動・公開 URL が確認できません。Funnel の公開設定は変更しません' } }
     }
     if ($KeepFunnelOff) { return [pscustomobject]@{ Ok = ((Get-TailscaleFunnelState) -eq 'off'); Message = 'ローカル起動・Funnel オフを確認' } }
     if ($funnel -ne 'on') {

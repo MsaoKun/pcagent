@@ -120,7 +120,7 @@ func (p *Probe) Command(v []string) string {
 		case "list":
 			rows:=[]map[string]string{}
 			for _,q:=range p.pending {c:=p.clients[q.Client];rows=append(rows,map[string]string{"request_id":q.ID,"client_id":q.Client,"client_name_unverified":c.Name,"redirect_uri":q.Redirect,"scope":q.Scope,"capability":capabilityLabel(q.Operations),"decision":q.Decision,"expires":q.Expires.UTC().Format(time.RFC3339)})}
-			for id,g:=range p.grants {rows=append(rows,map[string]string{"grant_id":id,"client_id":g.Client,"scope":g.Scope,"capability":capabilityLabel(g.Operations),"revoked":fmt.Sprint(g.Revoked),"expires":g.Expires.UTC().Format(time.RFC3339)})}
+			for id,g:=range p.grants {rows=append(rows,map[string]string{"grant_id":id,"client_id":g.Client,"client_name_unverified":p.clients[g.Client].Name,"scope":g.Scope,"capability":capabilityLabel(g.Operations),"revoked":fmt.Sprint(g.Revoked),"expires":g.Expires.UTC().Format(time.RFC3339)})}
 			b,_:=json.Marshal(rows);return string(b)
 		}
 	}

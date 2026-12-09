@@ -88,7 +88,7 @@ type Persistent struct {
 	mu sync.Mutex
 	slots chan struct{}
 	closed atomic.Bool
-	serverLock string
+	serverUnlock func()
 	invoke func(*http.Request, Invocation) Result
 	// Optional write hook is private; tests inject a failed commit before an HTTP response.
 	writeState func([]byte) error
@@ -113,9 +113,9 @@ func persistent(public,dir string) (*Persistent,error) {
 	return s,nil
 }
 func (s *Persistent) lock() (func(),error) {
-	path:=s.path+".lock"
-	if err:=os.Mkdir(path,0700);err!=nil{return nil,errors.New("OAuth store busy or lock unavailable")}
-	return func(){_ = os.Remove(path)},nil
+	unlock,err:=lockFile(s.path+".lock")
+	if err!=nil{return nil,errors.New("OAuth store busy or lock unavailable")}
+	return unlock,nil
 }
 func (s *Persistent) load(allowCreate bool) (diskState,error) {
 	var state diskState
@@ -191,8 +191,8 @@ func (s *Persistent) transact(allowCreate,server bool,fn func()) error {
 func NewPersistent(public,dir string)(*Persistent,error){
 	s,err:=persistent(public,dir);if err!=nil{return nil,err}
 	// Only one live HTTP server may own in-memory browser state for a store.
-	s.serverLock=s.path+".server.lock"
-	if err=os.Mkdir(s.serverLock,0700);err!=nil{return nil,errors.New("OAuth server already running or lock unavailable")}
+	s.serverUnlock,err=lockFile(s.path+".server.lock")
+	if err!=nil{return nil,errors.New("OAuth server already running or lock unavailable")}
 	err=s.transact(true,false,func(){
 		s.p.openUntil=time.Time{}
 		s.p.pending=map[digest]pending{}
@@ -219,7 +219,7 @@ func NewPersistentWithTools(public,dir string,tools []Tool,invoke func(*http.Req
 func (s *Persistent) Close(){
 	if s.closed.Swap(true){return}
 	s.mu.Lock();defer s.mu.Unlock()
-	if s.serverLock!=""{_ = os.Remove(s.serverLock)}
+	if s.serverUnlock!=nil{s.serverUnlock();s.serverUnlock=nil}
 }
 
 // AdminPersistent is local-only; it does not create a missing store, start a
