@@ -18,6 +18,12 @@ $script:RotationConfig = $null
 $script:RevokeArmed = $false   # 「コピー完了・古い鍵を失効」が有効か
 $script:Worker = $null
 $script:PendingAction = ''
+$script:LinkFolder = ''
+$script:LinkExpiry = ''
+$script:LinkLegacy = $false
+$script:LinkExpected = ''
+$script:LastLinkAttempt = ''
+$script:LastLinkNotice = ''
 $script:NextRefresh = [DateTime]::UtcNow
 $script:CommonPath = Join-Path $PSScriptRoot 'pcagent-common.ps1'
 
@@ -79,6 +85,8 @@ $btnCopy.Location = New-Object System.Drawing.Point(24, $script:rowY)
 $btnCopy.Size = New-Object System.Drawing.Size(220, 28)
 $btnCopy.Add_Click({
     try {
+        $linkStatus = Get-PcagentLinkStatus
+        if ($linkStatus.State -ne 'matched') { Set-Status 'Drive の鍵と登録の一致を確認してください（リンク・コピー未完了）'; return }
         $text = Get-HandoffText
         [System.Windows.Forms.Clipboard]::SetText($text)
         Set-Status 'AI に渡す案内をコピーしました（鍵ファイル本体は vm-keys から Drive へ）'
@@ -290,21 +298,23 @@ $form.Controls.Add($btnBrowse)
 $script:rowY += 30
 
 $btnSaveSettings = New-Object System.Windows.Forms.Button
-$btnSaveSettings.Text = '保存'
+$btnSaveSettings.Text = '保存・リンク'
 $btnSaveSettings.Location = New-Object System.Drawing.Point(150, $script:rowY)
 $btnSaveSettings.Size = New-Object System.Drawing.Size(100, 26)
 $btnSaveSettings.Add_Click({
     if (Test-ServerActionBusy) { Set-Status 'サーバー操作中です'; return }
-    try {
-        $cfg = Get-PcagentConfig
-        $cfg['KEY_FOLDER'] = $txtKeyFolder.Text.Trim()
-        Set-PcagentConfigFile -Config $cfg
-        $script:Config = Get-PcagentConfig
-        Set-Status "設定を保存しました: $(Get-SettingsPath)"
-    } catch {
-        Set-Status "設定の保存に失敗しました: $($_.Exception.Message)"
-    }
-    Refresh-Status
+    if ($script:RevokeArmed) { Set-Status '前回の鍵更新を先に完了してください'; return }
+    $folder = $txtKeyFolder.Text.Trim()
+    if (-not $folder) { Set-Status '鍵フォルダを選択してください'; return }
+    $answer = [System.Windows.Forms.MessageBox]::Show(
+        '鍵をリンクし直すと、旧リンクの鍵を失効させてサーバーを再起動します。実行中のジョブも終了します。旧形式の未登録鍵の場合、同期完了・正しいペアであることを確認してください。続けますか？',
+        'pcagent 鍵リンク', 'YesNo', 'Warning')
+    if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+    $script:LinkFolder = $folder
+    $script:LinkExpiry = $dtpExpiry.Value.ToString('yyyy-MM-dd')
+    $script:LinkLegacy = $true
+    $script:LinkExpected = ''
+    Request-ServerAction 'link'
 })
 $form.Controls.Add($btnSaveSettings)
 $script:rowY += 34
@@ -370,13 +380,26 @@ function Start-StatusWorker {
     $ps = [PowerShell]::Create()
     try {
         [void]$ps.AddScript({
-            param($common, $action)
+            param($common, $action, $folder, $expiry, $legacy, $expected, $skipLink)
             $ErrorActionPreference = 'Stop'
             . $common
             $result = $null
             try {
                 switch ($action) {
-                    'start' { $result = Start-PcagentServer }
+                    'start' {
+                        $info = Read-KeyInfo
+                        if (-not $info['CREDENTIAL_ID']) { $result = [pscustomobject]@{ Ok=$false; Message='先に鍵をリンクまたは初期設定してください' } }
+                        else {
+                            $cfg = Get-PcagentConfig
+                            $probe = Get-PcagentFolderLink -Config $cfg
+                            if ($probe.Ok -and $probe.State -eq 'registered' -and $probe.KeyId -eq $info['CREDENTIAL_ID']) {
+                                $result = Start-PcagentServer -KeepFunnelOff
+                                if ($result.Ok -and (Test-PcagentKeyConnection -KeyDirectory $cfg['KEY_FOLDER'] -Config $cfg -ExpectedKeyId $probe.KeyId).Verified) { $result = Start-PcagentServer }
+                                elseif ($result.Ok) { $result = [pscustomobject]@{ Ok=$false; Message='起動後の鍵認証に失敗しました。Funnel は公開しません' } }
+                            } else { $result = Start-PcagentServer }
+                        }
+                    }
+                    'link' { $result = Invoke-PcagentFolderRelink -Folder $folder -ExpiresDate $expiry -CommonPath $common -AllowLegacy:$legacy -ExpectedId $expected }
                     'stop'  { $result = Invoke-PcagentStopProcess -CommonPath $common }
                 }
             } catch {
@@ -389,8 +412,10 @@ function Start-StatusWorker {
                 $result.Ok = $false
                 $result.Message += ' / GUI 側の再確認と一致しません（要確認）'
             }
-            [pscustomobject]@{ Result = $result; Snapshot = $snapshot }
-        }.ToString()).AddArgument($script:CommonPath).AddArgument($Action)
+            $link = $null
+            if ($action -eq 'status' -and -not $skipLink) { try { $link = Get-PcagentLinkStatus } catch {} }
+            [pscustomobject]@{ Result = $result; Snapshot = $snapshot; Link = $link }
+        }.ToString()).AddArgument($script:CommonPath).AddArgument($Action).AddArgument($script:LinkFolder).AddArgument($script:LinkExpiry).AddArgument($script:LinkLegacy).AddArgument($script:LinkExpected).AddArgument($script:RevokeArmed)
         $script:Worker = [pscustomobject]@{ Pipeline = $ps; Async = $ps.BeginInvoke(); Action = $Action }
     } catch {
         $ps.Dispose()
@@ -412,6 +437,9 @@ function Request-ServerAction {
         $lblServer.Text = '停止処理中…'
         $lblFunnel.Text = '確認中…'
         Set-Status 'サーバーを停止しています…'
+    } elseif ($Action -eq 'link') {
+        $lblServer.Text = '鍵リンク処理中…'
+        Set-Status '鍵をリンクしています（旧鍵の失効・必要に応じ再起動）…'
     } else {
         $lblServer.Text = '起動処理中…'
         Set-Status 'サーバーを起動しています…'
@@ -497,19 +525,51 @@ function Complete-StatusWorker {
     if ($data) { $snapshot = $data.Snapshot }
     Update-StatusView -Snapshot $snapshot -Action $w.Action
     $script:NextRefresh = [DateTime]::UtcNow.AddSeconds(5)
+    if ($w.Action -eq 'link') {
+        $script:Config = Get-PcagentConfig
+        $txtKeyFolder.Text = $script:Config['KEY_FOLDER']
+        Update-KeyLabels
+    }
+    if ($w.Action -eq 'status' -and $data -and $data.Link -and -not $script:RevokeArmed) {
+        $link = $data.Link
+        if ($link.Message -ne $script:LastLinkNotice) { Set-Status $link.Message; $script:LastLinkNotice = $link.Message }
+        if ($link.State -eq 'changed') {
+            $fingerprint = "$($link.Folder)|$($link.KeyId)|$($link.Expires)"
+            if ($fingerprint -ne $script:LastLinkAttempt) {
+                $script:LastLinkAttempt = $fingerprint
+                $script:LinkFolder = $link.Folder
+                $script:LinkExpiry = $dtpExpiry.Value.ToString('yyyy-MM-dd')
+                $script:LinkLegacy = $false
+                $script:LinkExpected = $link.KeyId
+                Request-ServerAction 'link'
+            }
+        } elseif ($link.State -eq 'matched') { $script:LastLinkAttempt = '' }
+    }
 }
 
 # ================================================================ 初回チェック
 function Invoke-FirstRunIfNeeded {
+    $pending = Get-PcagentPendingRotation
+    if ($pending) {
+        $script:LastOldKeyId = $pending.OldId
+        $script:LastNewKeyId = $pending.NewId
+        $script:RotationConfig = $pending.RotationConfig
+        $script:RevokeArmed = $true
+        $btnRevoke.Enabled = $true
+        Set-Status '前回の鍵更新が未完了です。Drive コピー・旧鍵失効を完了してください'
+        return
+    }
     if (Get-PcagentIsFirstRun) {
-        Set-Status '初回起動を検出しました。初期設定（データ作成・鍵の登録）を実行します…'
+        Set-Status '初回起動です。既存の Drive 鍵を使う場合は鍵フォルダを指定して保存・リンクしてください'
+        $probe = Get-PcagentFolderLink -Config (Get-PcagentConfig)
+        if ($probe.Ok -or -not $probe.Missing) { return }
+        $cfg = Get-PcagentConfig
+        $folder = Resolve-ScriptPath $cfg['KEY_FOLDER']
+        if (Test-Path -LiteralPath $folder) { return }
+        $answer = [System.Windows.Forms.MessageBox]::Show('既存の鍵フォルダが見つかりません。新しい鍵を生成しますか？ 別PCの鍵を使用する場合は「いいえ」を選択してください。','pcagent 初期設定','YesNo','Question')
+        if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
         $r = Initialize-Pcagent
-        if ($r.Ok) {
-            Set-Status $r.Message
-        } else {
-            Set-Status "初期設定に失敗しました: $($r.Message)"
-            [void][System.Windows.Forms.MessageBox]::Show($r.Message, 'pcagent 初期設定', 'OK', 'Error')
-        }
+        Set-Status $r.Message
     }
 }
 

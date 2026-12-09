@@ -127,8 +127,10 @@ try {
         $idB = $rotation.NewCredentialId
         Assert-True ($rotation.OldCredentialId -eq $idA -and $idA -ne $idB) 'rotation preserves old identity'
         Assert-True (Test-PcagentDriveKey -Config $layout -ExpectedKeyId $idA).Verified 'old Drive key still valid before revoke'
+        Assert-True ((Get-PcagentLinkStatus).State -eq 'pending') 'auto-link suspended while local rotation pending'
+        Assert-True ((Get-PcagentPendingRotation).OldId -eq $idA) 'pending rotation can resume after GUI restart'
         Assert-True (Test-PcagentKeyConnection -KeyDirectory $vm -Config $layout -ExpectedKeyId $idB).Verified 'new VM bundle authenticates'
-        Assert-True (@(Get-ChildItem -LiteralPath $manage -Force).Count -eq 1 -and @(Get-ChildItem -LiteralPath $vm -Force).Count -eq 3) 'metadata-only management and complete VM bundle'
+        Assert-True (@(Get-ChildItem -LiteralPath $manage -Force).Count -eq 2 -and @(Get-ChildItem -LiteralPath $vm -Force).Count -eq 3) 'management metadata, pending rotation and complete VM bundle'
         foreach ($name in $assertNames) { Copy-Item -LiteralPath (Join-Path $vm $name) -Destination (Join-Path $drive $name) -Force }
         Assert-True (Test-PcagentDriveKey -Config $layout -ExpectedKeyId $idB).Verified 'copied new Drive bundle authenticates'
         Assert-True (Revoke-PcagentOldKey -OldKeyId $idA -NewKeyId $idB -Config $layout -RotationConfig $rotation.RotationConfig).Ok 'revoke old test key'
@@ -158,6 +160,74 @@ try {
         try { Assert-PcagentVmLayout -Config $overlap } catch { $rejected = $true }
         Assert-True $rejected 'reject overlapping directories'
         Write-Host 'VM key layout, legacy upgrade, real rotation and backup cleanup passed'
+
+        # Simulate another PC updating only the two shared Drive files.
+        $savedC = Join-Path $root 'saved-C'
+        [void](New-Item -ItemType Directory -Path $savedC)
+        foreach ($name in @('client.key','token')) { Copy-Item -LiteralPath (Join-Path $drive $name) -Destination $savedC }
+        $other = Join-Path $root 'other-PC'
+        $nextExpiry = [DateTime]::UtcNow.AddDays(3).ToString('yyyy-MM-ddTHH:mm:ssZ')
+        [void](Run-Checked $ctl @('gen-key','--out',$other,'--expires',$nextExpiry))
+        $credPath = Join-Path $layout.DATA_DIR 'credentials.json'
+        $beforeMix = (Get-FileHash -LiteralPath $credPath).Hash
+        Copy-Item -LiteralPath (Join-Path $other 'client.key') -Destination $drive -Force
+        Assert-True ((Get-PcagentLinkStatus).State -eq 'warning') 'half-synced bundle rejected'
+        Assert-True (-not (Invoke-PcagentFolderRelink -Folder $drive -ExpiresDate $date -CommonPath 'unused').Ok) 'mixed pair cannot switch'
+        Assert-True ((Get-FileHash -LiteralPath $credPath).Hash -eq $beforeMix) 'mixed pair did not change credentials'
+        Assert-True (Test-PcagentKeyConnection -KeyDirectory $savedC -Config $layout -ExpectedKeyId $idC).Verified 'old remains valid during sync'
+        Copy-Item -LiteralPath (Join-Path $other 'token') -Destination $drive -Force
+        Remove-Item -LiteralPath (Join-Path $drive 'client.pub')
+        $candidate = Get-PcagentLinkStatus
+        Assert-True ($candidate.State -eq 'changed') 'complete pair detected without public key'
+        # Real isolated server; only lifecycle/Funnel entry points are mocked.
+        $script:MockFunnel = 'on'
+        $script:StopCount = 0
+        $script:StartCount = 0
+        function Get-PcagentRuntimeState { return [pscustomobject]@{Running=(-not $script:layoutProc.HasExited);Stopped=$script:layoutProc.HasExited} }
+        function Get-TailscaleFunnelState { return $script:MockFunnel }
+        function Invoke-PcagentStopProcess {
+            param($CommonPath)
+            Assert-True (-not (Test-PcagentKeyConnection -KeyDirectory $savedC -Config $layout -ExpectedKeyId $idC).Verified) 'old revoked before restart'
+            $script:layoutProc.Kill()
+            [void]$script:layoutProc.WaitForExit(5000)
+            $script:layoutProc.Dispose()
+            $script:MockFunnel = 'off'
+            $script:StopCount++
+            return [pscustomobject]@{Ok=$true}
+        }
+        function Start-PcagentServer {
+            param([switch]$KeepFunnelOff)
+            if ($KeepFunnelOff) {
+                Assert-True ($script:MockFunnel -eq 'off') 'local-only restart first'
+                $script:layoutProc = Start-Process -FilePath $agent -ArgumentList (Join-NativeArguments @('serve','--data-dir',$layout.DATA_DIR,'--listen',$layout.LISTEN,'--install-dir',$layout.INSTALL_DIR)) -PassThru -WindowStyle Hidden
+                $deadline = [DateTime]::UtcNow.AddSeconds(15)
+                do {
+                    if (Test-PcagentHttpAlive -Listen $layout.LISTEN) { $script:StartCount++; return [pscustomobject]@{Ok=$true} }
+                    Start-Sleep -Milliseconds 200
+                } while ([DateTime]::UtcNow -lt $deadline)
+                return [pscustomobject]@{Ok=$false}
+            }
+            Assert-True (Test-PcagentKeyConnection -KeyDirectory $drive -Config $layout -ExpectedKeyId $candidate.KeyId).Verified 'new key verified before publication'
+            $script:MockFunnel = 'on'
+            return [pscustomobject]@{Ok=$true}
+        }
+        $linked = Invoke-PcagentFolderRelink -Folder $drive -ExpiresDate $date -CommonPath 'mock' -ExpectedId $candidate.KeyId
+        Assert-True $linked.Ok ('same folder relink: ' + $linked.Message)
+        Assert-True ($script:StopCount -eq 1 -and $script:StartCount -eq 1 -and $script:MockFunnel -eq 'on') 'one restart restores publication'
+        Assert-True ((Read-KeyInfo)['CREDENTIAL_ID'] -eq $candidate.KeyId -and (Get-PcagentLinkStatus).State -eq 'matched') 'metadata and link updated'
+        Assert-True (-not (Test-PcagentKeyConnection -KeyDirectory $savedC -Config $layout -ExpectedKeyId $idC).Verified) 'old stays revoked after restart'
+        Assert-True (Test-PcagentKeyConnection -KeyDirectory $drive -Config $layout -ExpectedKeyId $candidate.KeyId).Verified 'new authenticates after restart'
+        $newHash = (Get-FileHash -LiteralPath $credPath).Hash
+        Assert-True (Invoke-PcagentFolderRelink -Folder $drive -ExpiresDate $date -CommonPath 'mock').Ok 'same key idempotent'
+        Assert-True ($script:StopCount -eq 1 -and (Get-FileHash -LiteralPath $credPath).Hash -eq $newHash) 'same key not renewed or restarted'
+        $missing = Join-Path $root 'missing-folder'
+        $settingsBefore = (Get-FileHash -LiteralPath $settings).Hash
+        Assert-True (-not (Invoke-PcagentFolderRelink -Folder $missing -ExpiresDate $date -CommonPath 'mock').Ok) 'missing folder rejected'
+        Assert-True ((Get-FileHash -LiteralPath $settings).Hash -eq $settingsBefore) 'failed link leaves configured path'
+        foreach ($name in @('client.key','token')) { Copy-Item -LiteralPath (Join-Path $savedC $name) -Destination $drive -Force }
+        Assert-True ((Get-PcagentLinkStatus).State -eq 'warning') 'revoked bundle cannot be reimported'
+        Write-Host 'Drive relink, mixed pair rejection, old-key revocation and real restart passed'
+
     } finally {
         if ($layoutProc) {
             try { if (-not $layoutProc.HasExited) { $layoutProc.Kill(); [void]$layoutProc.WaitForExit(5000) } }

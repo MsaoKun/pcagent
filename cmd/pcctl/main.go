@@ -422,6 +422,7 @@ func cmdCancel(c *client.Client, args []string) error {
 func cmdGenKey(args []string) error {
 	fs := flag.NewFlagSet("gen-key", flag.ContinueOnError)
 	outDir := fs.String("out", "", "directory to write client.key, client.pub and token into (default: print to stdout)")
+	expires := fs.String("expires", "", "bundle expiry, RFC3339 (default one year)")
 	fs.Usage = func() { fmt.Fprintln(os.Stderr, "usage: pcctl gen-key [--out DIR]") }
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -430,7 +431,12 @@ func cmdGenKey(args []string) error {
 	if err != nil {
 		return err
 	}
-	token, err := auth.NewToken()
+	expiry := time.Now().AddDate(1, 0, 0)
+	if *expires != "" {
+		expiry, err = time.Parse(time.RFC3339, *expires)
+		if err != nil || !time.Now().Before(expiry) { return fmt.Errorf("invalid bundle expiry") }
+	}
+	token, err := auth.NewBundleToken(priv, expiry)
 	if err != nil {
 		return err
 	}

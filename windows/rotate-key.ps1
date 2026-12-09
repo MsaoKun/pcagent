@@ -20,7 +20,10 @@ if (-not $inputDate) { $inputDate = $default }
 
 Write-Info ''
 Write-Info '鍵を更新しています…'
-$r = Update-PcagentKey -NewExpiresDate $inputDate.Trim()
+$pending = Get-PcagentPendingRotation
+if ($pending) {
+    $r = [pscustomobject]@{ Ok=$true; OldCredentialId=$pending.OldId; NewCredentialId=$pending.NewId; Expires=$pending.Expires; RotationConfig=$pending.RotationConfig; Message='前回の鍵更新を再開します'; DriveCopyMessage='vm-keys の中身を Drive にコピーしてください' }
+} else { $r = Update-PcagentKey -NewExpiresDate $inputDate.Trim() }
 if (-not $r.Ok) {
     Write-Err $r.Message
     Write-Info '古い鍵はそのままです。'
