@@ -17,6 +17,7 @@ const redirect = "https://oauth-redirect.googleusercontent.com/r/test"
 
 type harness struct {
 	browserOrigin string
+	requestedScope string
 	t *testing.T
 	p *Probe
 	logs *bytes.Buffer
@@ -52,7 +53,8 @@ func (h harness) register(method string)map[string]any{
 func (h harness) auth(cid,verifier string)(string,string){
 	h.t.Helper()
 	sum:=hash(verifier)
-	v:=url.Values{"client_id":{cid},"redirect_uri":{redirect},"response_type":{"code"},"scope":{scope},"state":{"test-state-private"},"resource":{origin+"/mcp"},"code_challenge":{base64.RawURLEncoding.EncodeToString(sum[:])},"code_challenge_method":{"S256"}}
+	requested:=h.requestedScope;if requested==""{requested=scope}
+	v:=url.Values{"client_id":{cid},"redirect_uri":{redirect},"response_type":{"code"},"scope":{requested},"state":{"test-state-private"},"resource":{origin+"/mcp"},"code_challenge":{base64.RawURLEncoding.EncodeToString(sum[:])},"code_challenge_method":{"S256"}}
 	w:=h.req("GET","/oauth/authorize?"+v.Encode(),"","","",303)
 	loc:=w.Header().Get("Location")
 	page:=h.req("GET",loc,"","","",200)
@@ -71,12 +73,12 @@ func (h harness) call(token,method,params string,status int)*httptest.ResponseRe
 }
 
 func TestOAuthFlowAndRevocation(t *testing.T){
-	for _,tc:=range []struct{name,origin string}{{"server_to_server",""},{"gemini_browser",geminiOrigin}}{
-		t.Run(tc.name,func(t *testing.T){testOAuthFlowAndRevocation(t,tc.origin)})
+	for _,tc:=range []struct{name,origin,requested string}{{"server_to_server","",scope},{"gemini_browser",geminiOrigin,scope},{"gemini_dual_scope",geminiOrigin,allScopes}}{
+		t.Run(tc.name,func(t *testing.T){testOAuthFlowAndRevocation(t,tc.origin,tc.requested)})
 	}
 }
-func testOAuthFlowAndRevocation(t *testing.T,browserOrigin string){
-	h:=newHarness(t);h.browserOrigin=browserOrigin
+func testOAuthFlowAndRevocation(t *testing.T,browserOrigin,requested string){
+	h:=newHarness(t);h.browserOrigin=browserOrigin;h.requestedScope=requested
 	w:=h.call("","tools/list","{}",401)
 	if !strings.Contains(w.Header().Get("WWW-Authenticate"),origin+"/.well-known/oauth-protected-resource/mcp"){t.Fatal("metadata challenge")}
 	for _,path:=range []string{"/.well-known/oauth-protected-resource","/.well-known/oauth-protected-resource/mcp"}{
@@ -105,7 +107,9 @@ func testOAuthFlowAndRevocation(t *testing.T,browserOrigin string){
 	v.Set("client_id",cid);v.Set("client_secret",secret);v.Set("resource","https://other.invalid/mcp");h.exchange(v,400)
 	v.Set("resource",origin+"/mcp");v.Set("code_verifier",strings.Repeat("b",43));h.exchange(v,400)
 	v.Set("code_verifier",verifier)
+	if requested==allScopes{v.Set("scope","mcp:write mcp:read")}else{v.Set("scope",allScopes);h.exchange(v,400);v.Del("scope")}
 	tokens:=obj(t,h.exchange(v,200));at:=tokens["access_token"].(string);rt:=tokens["refresh_token"].(string)
+	if tokens["scope"]!=requested{t.Fatal("issued scope differs from consent")}
 	h.exchange(v,400)
 	if obj(t,h.call(at,"initialize",`{"protocolVersion":"2025-11-25"}`,200))["result"].(map[string]any)["protocolVersion"]!=protocol{t.Fatal("protocol")}
 	h.req("POST","/mcp",`{"jsonrpc":"2.0","method":"notifications/initialized"}`,"application/json",at,202)
@@ -115,7 +119,10 @@ func testOAuthFlowAndRevocation(t *testing.T,browserOrigin string){
 	h.req("GET","/mcp","","",at,405)
 	h.req("POST","/v1/status","{}","application/json",at,404)
 	f:=url.Values{"grant_type":{"refresh_token"},"client_id":{cid},"client_secret":{secret},"refresh_token":{rt},"resource":{origin+"/mcp"}}
+	if requested==scope{f.Set("scope",allScopes);h.exchange(f,400)}
+	f.Set("scope",requested)
 	t2:=obj(t,h.exchange(f,200));at2:=t2["access_token"].(string);rt2:=t2["refresh_token"].(string)
+	if t2["scope"]!=requested{t.Fatal("refreshed scope differs from consent")}
 	if rt==rt2{t.Fatal("refresh not rotated")}
 	h.call(at,"ping","{}",401)
 	h.call(at2,"ping","{}",200)
@@ -265,10 +272,54 @@ func TestDCRSixGoogleRedirects(t *testing.T) {
 	cid:=registered["client_id"].(string)
 	got:=h.p.clients[cid].Redirects
 	if strings.Join(got," ")!=strings.Join(redirects," "){t.Fatal("registered redirect URIs differ")}
-	if registered["scope"]!="mcp:read"{t.Fatal("probe grant scope changed")}
+	if registered["scope"]!=allScopes{t.Fatal("DCR scope advertisement differs from Discovery")}
 	bad:=append([]string(nil),redirects...);bad[5]="https://other.invalid/a/test"
 	h.req("POST","/oauth/register",body(bad),"application/json","",400)
 	h.req("POST","/oauth/register",body(append(redirects,"https://oauth-redirect.googleusercontent.com/r/extra")),"application/json","",400)
 	if len(h.p.clients)!=1{t.Fatal("rejected DCR modified client store")}
 	if !strings.Contains(h.logs.String(),"invalid_client_metadata"){t.Fatal("missing invalid metadata diagnostic")}
+}
+
+
+func TestScopeNegotiation(t *testing.T) {
+	for _,tc:=range []struct{raw,want string;ok bool}{
+		{"",scope,true},{scope,scope,true},{writeScope,writeScope,true},{allScopes,allScopes,true},
+		{"mcp:write mcp:read",allScopes,true},{"mcp:read mcp:read","",false},
+		{"mcp:read unknown","",false},{"MCP:READ","",false},{"mcp:read  mcp:write","",false},
+		{"mcp:read\tmcp:write","",false},{" mcp:read","",false},
+	}{
+		got,ok:=normalizeScope(tc.raw,scope);if got!=tc.want || ok!=tc.ok{t.Errorf("normalize %q = %q,%v",tc.raw,got,ok)}
+	}
+	h:=newHarness(t);h.p.Command([]string{"open"})
+	c:=h.register("client_secret_post");cid:=c["client_id"].(string);secret:=c["client_secret"].(string)
+	verifier:=strings.Repeat("a",43)
+	sum:=hash(verifier)
+	q:=url.Values{"client_id":{cid},"redirect_uri":{redirect},"response_type":{"code"},"state":{"synthetic-state"},"resource":{origin+"/mcp"},"code_challenge":{base64.RawURLEncoding.EncodeToString(sum[:])},"code_challenge_method":{"S256"}}
+	for _,bad:=range []string{"mcp:read unknown","mcp:read mcp:read"}{
+		q.Set("scope",bad);h.req("GET","/oauth/authorize?"+q.Encode(),"","","",400)
+	}
+	q.Del("scope")
+	h.req("GET","/oauth/authorize?"+q.Encode(),"","","",303)
+	// A registered read-only client cannot request more than its registration.
+	restricted:=obj(t,h.req("POST","/oauth/register",`{"redirect_uris":["`+redirect+`"],"scope":"mcp:read"}`,"application/json","",201))
+	q.Set("client_id",restricted["client_id"].(string));q.Set("scope",allScopes)
+	h.req("GET","/oauth/authorize?"+q.Encode(),"","","",400)
+	// Dual consent is bound to the code and grant. A refresh can narrow the
+	// access token; its replacement refresh token retains the original grant.
+	c=h.register("client_secret_post");cid=c["client_id"].(string);secret=c["client_secret"].(string)
+	h.requestedScope=allScopes
+	loc,rid:=h.auth(cid,verifier)
+	if !strings.Contains(h.p.Command([]string{"list"}),allScopes){t.Fatal("consent scope not shown")}
+	h.p.Command([]string{"approve",rid})
+	cb:=h.req("GET",loc,"","","",302)
+	u,e:=url.Parse(cb.Header().Get("Location"));if e!=nil{t.Fatal(e)}
+	v:=url.Values{"grant_type":{"authorization_code"},"client_id":{cid},"client_secret":{secret},"code":{u.Query().Get("code")},"redirect_uri":{redirect},"resource":{origin+"/mcp"},"code_verifier":{verifier}}
+	tokens:=obj(t,h.exchange(v,200));if tokens["scope"]!=allScopes{t.Fatal("omitted exchange scope did not preserve consent")}
+	f:=url.Values{"grant_type":{"refresh_token"},"client_id":{cid},"client_secret":{secret},"refresh_token":{tokens["refresh_token"].(string)},"resource":{origin+"/mcp"},"scope":{writeScope}}
+	narrow:=obj(t,h.exchange(f,200));if narrow["scope"]!=writeScope{t.Fatal("narrowed token has wrong scope")}
+	h.call(narrow["access_token"].(string),"tools/list","{}",403)
+	f.Set("refresh_token",narrow["refresh_token"].(string));f.Set("scope","unknown");h.exchange(f,400)
+	f.Del("scope")
+	restored:=obj(t,h.exchange(f,200));if restored["scope"]!=allScopes{t.Fatal("refresh did not preserve original grant scope")}
+	h.call(restored["access_token"].(string),"tools/call",`{"name":"check_connection","arguments":{}}`,200)
 }

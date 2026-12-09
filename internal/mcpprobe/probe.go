@@ -25,6 +25,8 @@ import (
 
 const (
 	scope = "mcp:read"
+	writeScope = "mcp:write"
+	allScopes = scope + " " + writeScope
 	protocol = "2025-11-25"
 	maxClients = 64
 	maxPending = 32
@@ -38,11 +40,11 @@ const (
 var verifierPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
 var challengePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 
-type client struct { Secret [32]byte; Method, Name string; Redirects []string }
-type pending struct { ID, Client, Redirect, State, Challenge string; Expires time.Time; Decision string }
-type code struct { Client, Redirect, Challenge, Request string; Expires time.Time }
-type grant struct { Client string; Expires time.Time; Revoked bool }
-type token struct { Grant string; Expires time.Time }
+type client struct { Secret [32]byte; Method, Name, Scope string; Redirects []string }
+type pending struct { ID, Client, Redirect, State, Challenge, Scope string; Expires time.Time; Decision string }
+type code struct { Client, Redirect, Challenge, Request, Scope string; Expires time.Time }
+type grant struct { Client, Scope string; Expires time.Time; Revoked bool }
+type token struct { Grant, Scope string; Expires time.Time }
 
 // All mutable state is locked. Secrets used for lookup are hashes only.
 // This experiment is intentionally ephemeral: stopping it revokes everything.
@@ -106,8 +108,8 @@ func (p *Probe) Command(v []string) string {
 		case "close":p.openUntil=time.Time{};p.event("enrollment","closed","","","");return "new enrollment closed"
 		case "list":
 			rows:=[]map[string]string{}
-			for _,q:=range p.pending {c:=p.clients[q.Client];rows=append(rows,map[string]string{"request_id":q.ID,"client_id":q.Client,"client_name_unverified":c.Name,"redirect_uri":q.Redirect,"scope":scope,"decision":q.Decision,"expires":q.Expires.UTC().Format(time.RFC3339)})}
-			for id,g:=range p.grants {rows=append(rows,map[string]string{"grant_id":id,"client_id":g.Client,"revoked":fmt.Sprint(g.Revoked),"expires":g.Expires.UTC().Format(time.RFC3339)})}
+			for _,q:=range p.pending {c:=p.clients[q.Client];rows=append(rows,map[string]string{"request_id":q.ID,"client_id":q.Client,"client_name_unverified":c.Name,"redirect_uri":q.Redirect,"scope":q.Scope,"decision":q.Decision,"expires":q.Expires.UTC().Format(time.RFC3339)})}
+			for id,g:=range p.grants {rows=append(rows,map[string]string{"grant_id":id,"client_id":g.Client,"scope":g.Scope,"revoked":fmt.Sprint(g.Revoked),"expires":g.Expires.UTC().Format(time.RFC3339)})}
 			b,_:=json.Marshal(rows);return string(b)
 		}
 	}
@@ -150,16 +152,16 @@ func (p *Probe) ServeHTTP(w http.ResponseWriter,r *http.Request) {
 	p.prune()
 	switch r.URL.Path {
 	// PR 1 compatibility experiment: match upstream Discovery metadata.
-	// Advertising mcp:write does not grant write access; the probe remains
-	// read-only and issues only mcp:read tokens. Revocation stays implemented.
+	// Scope labels are negotiated and bound to consent below. The probe
+	// exposes no write tools, even when mcp:write is granted. Revocation stays implemented.
 	case "/.well-known/oauth-protected-resource","/.well-known/oauth-protected-resource/mcp":
 		if r.Method!="GET"{method(w,"GET");return}
 		p.event("resource_metadata","ok","","","")
-		writeJSON(w,200,map[string]any{"resource":p.resource,"authorization_servers":[]string{p.base},"scopes_supported":[]string{scope,"mcp:write"},"bearer_methods_supported":[]string{"header"}})
+		writeJSON(w,200,map[string]any{"resource":p.resource,"authorization_servers":[]string{p.base},"scopes_supported":[]string{scope,writeScope},"bearer_methods_supported":[]string{"header"}})
 	case "/.well-known/oauth-authorization-server":
 		if r.Method!="GET"{method(w,"GET");return}
 		p.event("authorization_metadata","ok","","","")
-		writeJSON(w,200,map[string]any{"issuer":p.base,"authorization_endpoint":p.base+"/oauth/authorize","token_endpoint":p.base+"/oauth/token","registration_endpoint":p.base+"/oauth/register","response_types_supported":[]string{"code"},"grant_types_supported":[]string{"authorization_code","refresh_token"},"code_challenge_methods_supported":[]string{"S256"},"token_endpoint_auth_methods_supported":[]string{"client_secret_basic","client_secret_post","none"},"scopes_supported":[]string{scope,"mcp:write"}})
+		writeJSON(w,200,map[string]any{"issuer":p.base,"authorization_endpoint":p.base+"/oauth/authorize","token_endpoint":p.base+"/oauth/token","registration_endpoint":p.base+"/oauth/register","response_types_supported":[]string{"code"},"grant_types_supported":[]string{"authorization_code","refresh_token"},"code_challenge_methods_supported":[]string{"S256"},"token_endpoint_auth_methods_supported":[]string{"client_secret_basic","client_secret_post","none"},"scopes_supported":[]string{scope,writeScope}})
 	case "/oauth/register":
 		if r.Method!="POST"{method(w,"POST");return};p.register(w,r)
 	case "/oauth/authorize":
@@ -190,21 +192,48 @@ func decode(r *http.Request,v any) bool {
 }
 func (p *Probe) register(w http.ResponseWriter,r *http.Request) {
 	if !p.now().Before(p.openUntil) || len(p.clients)>=maxClients{p.event("register","closed_or_full","","","");fail(w,429,"registration_closed");return}
-	var req struct{ Redirects []string `json:"redirect_uris"`; Name string `json:"client_name"`; Method string `json:"token_endpoint_auth_method"`; Grants []string `json:"grant_types"`; Responses []string `json:"response_types"` }
+	var req struct{ Redirects []string `json:"redirect_uris"`; Name string `json:"client_name"`; Method string `json:"token_endpoint_auth_method"`; Grants []string `json:"grant_types"`; Responses []string `json:"response_types"`; Scope string `json:"scope"` }
 	if !decode(r,&req) || len(req.Redirects)==0 || len(req.Redirects)>6 || len(req.Name)>120{p.event("register","invalid_client_metadata","","","");fail(w,400,"invalid_client_metadata");return}
 	for _,v:=range req.Redirects{if !validRedirect(v){p.event("register","redirect_rejected","","","");fail(w,400,"invalid_redirect_uri");return}}
 	for _,g:=range req.Grants{if g!="authorization_code" && g!="refresh_token"{fail(w,400,"invalid_client_metadata");return}}
 	for _,v:=range req.Responses{if v!="code"{fail(w,400,"invalid_client_metadata");return}}
 	if req.Method==""{req.Method="client_secret_basic"}
 	if req.Method!="client_secret_basic" && req.Method!="client_secret_post" && req.Method!="none"{fail(w,400,"invalid_client_metadata");return}
+	registeredScope,ok:=normalizeScope(req.Scope,allScopes)
+	if !ok{p.event("register","invalid_scope","","","");fail(w,400,"invalid_client_metadata");return}
 	id,err:=random("cli_");if err!=nil{fail(w,500,"server_error");return}
-	c:=client{Method:req.Method,Name:req.Name,Redirects:req.Redirects}
-	res:=map[string]any{"client_id":id,"client_id_issued_at":p.now().Unix(),"redirect_uris":req.Redirects,"token_endpoint_auth_method":req.Method,"grant_types":[]string{"authorization_code","refresh_token"},"response_types":[]string{"code"},"scope":scope}
+	c:=client{Method:req.Method,Name:req.Name,Redirects:req.Redirects,Scope:registeredScope}
+	res:=map[string]any{"client_id":id,"client_id_issued_at":p.now().Unix(),"redirect_uris":req.Redirects,"token_endpoint_auth_method":req.Method,"grant_types":[]string{"authorization_code","refresh_token"},"response_types":[]string{"code"},"scope":registeredScope}
 	if req.Method!="none"{secret,err:=random("cs_");if err!=nil{fail(w,500,"server_error");return};c.Secret=hash(secret);res["client_secret"]=secret;res["client_secret_expires_at"]=0}
 	p.clients[id]=c;p.event("register","ok",id,"","");writeJSON(w,201,res)
 }
 func one(v url.Values) bool { for _,a:=range v{if len(a)!=1{return false}};return true }
 func contains(a []string,s string) bool {for _,v:=range a{if v==s{return true}};return false}
+// OAuth scope is a case-sensitive, space-delimited set. Return a stable
+// ordering; reject unknown names, duplicate names and malformed separators.
+// Omission uses the explicitly chosen default of the caller.
+func normalizeScope(raw, fallback string) (string,bool) {
+	if raw==""{raw=fallback}
+	read,write:=false,false
+	for _,s:=range strings.Split(raw," "){
+		switch s {
+		case scope:if read{return "",false};read=true
+		case writeScope:if write{return "",false};write=true
+		default:return "",false
+		}
+	}
+	if read && write{return allScopes,true}
+	if read{return scope,true}
+	if write{return writeScope,true}
+	return "",false
+}
+func scopeSubset(requested,approved string) bool {
+	if requested==""{return false}
+	for _,s:=range strings.Split(requested," "){
+		if !contains(strings.Split(approved," "),s){return false}
+	}
+	return true
+}
 func (p *Probe) authorize(w http.ResponseWriter,r *http.Request) {
 	q,err:=url.ParseQuery(r.URL.RawQuery)
 	if err!=nil || !one(q){fail(w,400,"invalid_request");return}
@@ -212,13 +241,15 @@ func (p *Probe) authorize(w http.ResponseWriter,r *http.Request) {
 	if !ok{p.event("authorize","unknown_client","","","");fail(w,400,"invalid_client");return}
 	if !contains(c.Redirects,q.Get("redirect_uri")) || !validRedirect(q.Get("redirect_uri")){p.event("authorize","redirect_rejected",cid,"","");fail(w,400,"invalid_request");return}
 	if q.Get("resource")!=p.resource {p.event("authorize","resource_mismatch",cid,"","");fail(w,400,"invalid_target");return}
-	if (q.Get("scope")!="" && q.Get("scope")!=scope) || q.Get("response_type")!="code" || q.Get("code_challenge_method")!="S256" || !challengePattern.MatchString(q.Get("code_challenge")) || q.Get("state")=="" || len(q.Get("state"))>2048 {
+	requested,ok:=normalizeScope(q.Get("scope"),scope)
+	if !ok || !scopeSubset(requested,c.Scope){p.event("authorize","invalid_scope",cid,"","");fail(w,400,"invalid_scope");return}
+	if q.Get("response_type")!="code" || q.Get("code_challenge_method")!="S256" || !challengePattern.MatchString(q.Get("code_challenge")) || q.Get("state")=="" || len(q.Get("state"))>2048 {
 		p.event("authorize","invalid_parameters",cid,"","");fail(w,400,"invalid_request");return
 	}
 	if !p.now().Before(p.openUntil) || len(p.pending)>=maxPending{p.event("authorize","closed_or_full",cid,"","");fail(w,429,"registration_closed");return}
 	ticket,err:=random("wait_");if err!=nil{fail(w,500,"server_error");return}
 	id,err:=random("req_");if err!=nil{fail(w,500,"server_error");return}
-	p.pending[hash(ticket)]=pending{ID:id,Client:cid,Redirect:q.Get("redirect_uri"),State:q.Get("state"),Challenge:q.Get("code_challenge"),Expires:p.now().Add(5*time.Minute)}
+	p.pending[hash(ticket)]=pending{ID:id,Client:cid,Redirect:q.Get("redirect_uri"),State:q.Get("state"),Challenge:q.Get("code_challenge"),Scope:requested,Expires:p.now().Add(5*time.Minute)}
 	p.event("authorize","pending",cid,id,"")
 	http.Redirect(w,r,"/oauth/wait/"+ticket,http.StatusSeeOther)
 }
@@ -234,7 +265,7 @@ func (p *Probe) wait(w http.ResponseWriter,ticket string) {
 	if q.Decision=="deny"{values.Set("error","access_denied")}else{
 		if len(p.codes)>=maxPending{fail(w,503,"busy");return}
 		raw,err:=random("code_");if err!=nil{fail(w,500,"server_error");return}
-		p.codes[hash(raw)]=code{Client:q.Client,Redirect:q.Redirect,Challenge:q.Challenge,Request:q.ID,Expires:p.now().Add(2*time.Minute)}
+		p.codes[hash(raw)]=code{Client:q.Client,Redirect:q.Redirect,Challenge:q.Challenge,Request:q.ID,Scope:q.Scope,Expires:p.now().Add(2*time.Minute)}
 		values.Set("code",raw)
 	}
 	delete(p.pending,key);dest.RawQuery=values.Encode()
@@ -265,39 +296,42 @@ func (p *Probe) tokenEndpoint(w http.ResponseWriter,r *http.Request) {
 		w.WriteHeader(200);return
 	}
 	if v.Get("resource")!=p.resource{p.event("token","resource_mismatch",cid,"","");fail(w,400,"invalid_target");return}
-	if v.Get("scope")!="" && v.Get("scope")!=scope{fail(w,400,"invalid_scope");return}
 	switch v.Get("grant_type"){
 	case "authorization_code":
 		k:=hash(v.Get("code"));c,ok:=p.codes[k]
 		if !ok || c.Client!=cid || c.Redirect!=v.Get("redirect_uri"){p.event("token","invalid_code",cid,"","");fail(w,400,"invalid_grant");return}
 		verify:=v.Get("code_verifier");h:=hash(verify)
 		if !verifierPattern.MatchString(verify) || subtle.ConstantTimeCompare([]byte(base64.RawURLEncoding.EncodeToString(h[:])),[]byte(c.Challenge))!=1{p.event("token","pkce_rejected",cid,c.Request,"");fail(w,400,"invalid_grant");return}
+		issuedScope,ok:=normalizeScope(v.Get("scope"),c.Scope)
+		if !ok || !scopeSubset(issuedScope,c.Scope){p.event("token","invalid_scope",cid,c.Request,"");fail(w,400,"invalid_scope");return}
 		if len(p.grants)>=maxGrants{fail(w,503,"busy");return}
 		gid,e:=random("grant_");if e!=nil{fail(w,500,"server_error");return}
-		g:=grant{Client:cid,Expires:p.now().Add(grantTTL)}
-		at,rt,e:=p.newTokens(gid,g);if e!=nil{fail(w,500,"server_error");return}
-		p.grants[gid]=g;delete(p.codes,k);p.event("token","code_exchanged",cid,c.Request,gid);p.tokenResponse(w,at,rt,g)
+		g:=grant{Client:cid,Scope:issuedScope,Expires:p.now().Add(grantTTL)}
+		at,rt,e:=p.newTokens(gid,g,issuedScope);if e!=nil{fail(w,500,"server_error");return}
+		p.grants[gid]=g;delete(p.codes,k);p.event("token","code_exchanged",cid,c.Request,gid);p.tokenResponse(w,at,rt,g,issuedScope)
 	case "refresh_token":
 		k:=hash(v.Get("refresh_token"))
 		if old,ok:=p.spent[k];ok && p.grants[old.Grant].Client==cid{p.event("refresh","reuse_detected",cid,"",old.Grant);p.revoke(old.Grant);fail(w,400,"invalid_grant");return}
 		t,ok:=p.refresh[k];g,valid:=p.grants[t.Grant]
 		if !ok || !valid || g.Revoked || g.Client!=cid{p.event("refresh","invalid_grant",cid,"","");fail(w,400,"invalid_grant");return}
+		issuedScope,ok:=normalizeScope(v.Get("scope"),t.Scope)
+		if !ok || !scopeSubset(issuedScope,t.Scope) || !scopeSubset(issuedScope,g.Scope){p.event("refresh","invalid_scope",cid,"",t.Grant);fail(w,400,"invalid_scope");return}
 		if len(p.spent)>=maxSpent{p.event("refresh","rotation_limit",cid,"",t.Grant);p.revoke(t.Grant);fail(w,400,"invalid_grant");return}
 		// Invalidate the preceding access token as well, keeping bounded state.
-		at,rt,e:=p.newTokens(t.Grant,g);if e!=nil{fail(w,500,"server_error");return}
+		at,rt,e:=p.newTokens(t.Grant,g,issuedScope);if e!=nil{fail(w,500,"server_error");return}
 		for k2,a:=range p.access{if a.Grant==t.Grant && k2!=hash(at){delete(p.access,k2)}}
 		delete(p.refresh,k);p.spent[k]=token{Grant:t.Grant,Expires:g.Expires}
-		p.event("refresh","rotated",cid,"",t.Grant);p.tokenResponse(w,at,rt,g)
+		p.event("refresh","rotated",cid,"",t.Grant);p.tokenResponse(w,at,rt,g,issuedScope)
 	default:fail(w,400,"unsupported_grant_type")
 	}
 }
-func (p *Probe) newTokens(gid string,g grant)(string,string,error) {
+func (p *Probe) newTokens(gid string,g grant,accessScope string)(string,string,error) {
 	at,e:=random("at_");if e!=nil{return "","",e};rt,e:=random("rt_");if e!=nil{return "","",e}
-	p.access[hash(at)]=token{Grant:gid,Expires:earlier(g.Expires,p.now().Add(accessTTL))}
-	p.refresh[hash(rt)]=token{Grant:gid,Expires:earlier(g.Expires,p.now().Add(refreshTTL))}
+	p.access[hash(at)]=token{Grant:gid,Scope:accessScope,Expires:earlier(g.Expires,p.now().Add(accessTTL))}
+	p.refresh[hash(rt)]=token{Grant:gid,Scope:g.Scope,Expires:earlier(g.Expires,p.now().Add(refreshTTL))}
 	return at,rt,nil
 }
-func (p *Probe) tokenResponse(w http.ResponseWriter,at,rt string,g grant) {
+func (p *Probe) tokenResponse(w http.ResponseWriter,at,rt string,g grant,accessScope string) {
 	seconds:=int(earlier(g.Expires,p.now().Add(accessTTL)).Sub(p.now()).Seconds())
-	writeJSON(w,200,map[string]any{"access_token":at,"token_type":"Bearer","expires_in":seconds,"refresh_token":rt,"scope":scope})
+	writeJSON(w,200,map[string]any{"access_token":at,"token_type":"Bearer","expires_in":seconds,"refresh_token":rt,"scope":accessScope})
 }

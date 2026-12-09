@@ -25,6 +25,13 @@ func (p *Probe) mcp(w http.ResponseWriter,r *http.Request) {
 	if len(r.Header.Values("Authorization"))!=1 || len(a)!=2 || !strings.EqualFold(a[0],"Bearer"){p.event("mcp","missing_auth","","","");p.unauthorized(w);return}
 	t,ok:=p.access[hash(a[1])];g,valid:=p.grants[t.Grant]
 	if !ok || !valid || g.Revoked{p.event("mcp","invalid_auth","","","");p.unauthorized(w);return}
+	// The only tool is read-only. A write-only token does not authorize it;
+	// even dual-scope tokens cannot access any PC operation.
+	if !scopeSubset(scope,t.Scope) || !scopeSubset(t.Scope,g.Scope){
+		p.event("mcp","insufficient_scope",g.Client,"",t.Grant)
+		w.Header().Set("WWW-Authenticate",`Bearer error="insufficient_scope", scope="mcp:read"`)
+		fail(w,403,"insufficient_scope");return
+	}
 	if r.URL.RawQuery!=""{fail(w,400,"invalid_request");return}
 	if r.Method!="POST"{method(w,"POST");return}
 	if v:=r.Header.Get("MCP-Protocol-Version");v!="" && !supported(v){fail(w,400,"unsupported_protocol_version");return}
