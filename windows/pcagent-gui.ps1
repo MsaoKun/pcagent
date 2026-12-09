@@ -30,7 +30,7 @@ $script:CommonPath = Join-Path $PSScriptRoot 'pcagent-common.ps1'
 # ---------------------------------------------------------------- ウィンドウ
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'pcagent'
-$form.ClientSize = New-Object System.Drawing.Size(540, 730)
+$form.ClientSize = New-Object System.Drawing.Size(540, 716)
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'Sizable'
 $form.AutoScroll = $true
@@ -136,9 +136,9 @@ $txtConnections.WordWrap = $true
 $txtConnections.BackColor = [System.Drawing.Color]::White
 $txtConnections.Font = New-Object System.Drawing.Font('Consolas', 9)
 $txtConnections.Location = New-Object System.Drawing.Point(24, $script:rowY)
-$txtConnections.Size = New-Object System.Drawing.Size(492, 110)
+$txtConnections.Size = New-Object System.Drawing.Size(492, 80)
 $form.Controls.Add($txtConnections)
-$script:rowY += 118
+$script:rowY += 88
 
 # ================================================================ サーバー
 Add-SectionLabel 'サーバー'
@@ -357,7 +357,7 @@ $messages.ScrollBars = 'Vertical'
 $messages.WordWrap = $false
 $messages.BackColor = [System.Drawing.Color]::White
 $messages.Location = New-Object System.Drawing.Point(12, $script:rowY)
-$messages.Size = New-Object System.Drawing.Size(516, (600 - $script:rowY - 12))
+$messages.Size = New-Object System.Drawing.Size(516, ($form.ClientSize.Height - $script:rowY - 12))
 $messages.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
 $form.Controls.Add($messages)
 
