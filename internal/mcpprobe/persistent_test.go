@@ -239,3 +239,23 @@ func TestPersistentShortContentionRecovers(t *testing.T){
 	h.call(at,200)
 	<-done
 }
+
+func TestPersistentFreshStartupCreatesStore(t *testing.T) {
+	h:=newPersistentHarness(t)
+	// Startup must commit an empty, closed store before exposing Discovery.
+	var state diskState
+	if e:=json.Unmarshal(h.raw(),&state);e!=nil{t.Fatal(e)}
+	if e:=state.validate(origin+"/mcp");e!=nil{t.Fatal(e)}
+	if !state.OpenUntil.IsZero() || len(state.Clients)!=0 || len(state.Grants)!=0{t.Fatal("fresh store must be empty and closed")}
+	if got:=h.admin("list");got!="[]"{t.Fatal("fresh store list must succeed")}
+	h.request("GET","/.well-known/oauth-authorization-server","","","",200)
+	h.admin("open")
+	h.register()
+	// No lazy recreation of a missing live store, even for local admin.
+	if e:=os.Remove(filepath.Join(h.dir,"oauth.json"));e!=nil{t.Fatal(e)}
+	h.request("GET","/.well-known/oauth-authorization-server","","","",503)
+	for _,action:=range []string{"list","open"} {
+		if _,e:=AdminPersistent(origin,h.dir,[]string{action});e==nil{t.Fatalf("missing store accepted by %s",action)}
+	}
+	if _,e:=os.Stat(filepath.Join(h.dir,"oauth.json"));!os.IsNotExist(e){t.Fatal("missing live store recreated")}
+}

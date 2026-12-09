@@ -114,6 +114,76 @@ try {
     Close-Toast
     Assert-True ($null -eq $script:ToastLabel -and $null -eq $script:ToastTimer) 'toast cleanup preserved'
     Write-Host 'Compact GUI layout, link indicator, status replacement and copy toast tests passed'
+
+    # Exercise the actual dialog refresh and button state, without displaying
+    # a window or invoking a real admin command, server, or Funnel.
+    $mcpTestDir = Join-Path ([IO.Path]::GetTempPath()) ('pcagent-first-enrollment-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($mcpTestDir)
+    $mcpTestForm = New-Object System.Windows.Forms.Form
+    try {
+        $script:McpTestOrigin = 'https://node.tail.ts.net'
+        $script:McpTestCalls = @()
+        $script:McpTestListFails = $false
+        function Get-PcagentConfig { return @{ DATA_DIR=$mcpTestDir; MCP_ENABLED='true'; KEY_FOLDER=$fakeFolder } }
+        function Invoke-PcagentMcpAdmin {
+            param($Action,$Id,$Config,$Origin)
+            $script:McpTestCalls += $Action
+            if ($Origin -cne $script:McpTestOrigin) { throw 'wrong origin' }
+            if ($Action -eq 'list' -and $script:McpTestListFails) { throw 'synthetic store unavailable' }
+            if ($Action -eq 'list') { return @() }
+            if ($Action -eq 'open') { return 'registration open' }
+            throw 'unexpected action'
+        }
+        function Get-PcagentMcpOrigin { return $script:McpTestOrigin }
+        function Get-PcagentMcpView { param($Config,$Runtime,$Origin); return $script:LastSnapshot.Mcp }
+        $script:Worker = $null
+        $script:PendingAction = ''
+        $script:LastSnapshot = [pscustomobject]@{ Mcp=[pscustomobject]@{ State='on'; Origin=$script:McpTestOrigin } }
+        $d = [pscustomobject]@{ Form=$mcpTestForm; DataDir=$mcpTestDir; Origin=$script:McpTestOrigin; Configured=$true; Busy=$false; ListValid=$false;
+            EnabledBox=(New-Object System.Windows.Forms.CheckBox); List=(New-Object System.Windows.Forms.ListView);
+            Runtime=(New-Object System.Windows.Forms.Label); Detail=(New-Object System.Windows.Forms.TextBox); Status=(New-Object System.Windows.Forms.Label);
+            Apply=(New-Object System.Windows.Forms.Button); Open=(New-Object System.Windows.Forms.Button); CloseEnrollment=(New-Object System.Windows.Forms.Button);
+            Approve=(New-Object System.Windows.Forms.Button); Deny=(New-Object System.Windows.Forms.Button); Revoke=(New-Object System.Windows.Forms.Button); Refresh=(New-Object System.Windows.Forms.Button) }
+        foreach ($control in @($d.EnabledBox,$d.List,$d.Runtime,$d.Detail,$d.Status,$d.Apply,$d.Open,$d.CloseEnrollment,$d.Approve,$d.Deny,$d.Revoke,$d.Refresh)) { $mcpTestForm.Controls.Add($control) }
+        $script:McpDialog = $d
+        $d.EnabledBox.Checked = $true
+        $d.Status.Text = '連携ストアは未作成です。'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $mcpTestDir 'oauth.json'))) 'first enrollment no visible store'
+        Refresh-McpDialog
+        Assert-True ($d.ListValid -and $d.Open.Enabled -and $d.List.Items.Count -eq 0) 'healthy MCP and successful empty list enable first enrollment'
+        Assert-True (($script:McpTestCalls -join ',') -eq 'list') 'first refresh actually verifies list'
+        Assert-True ($d.Status.Text -notmatch '未作成') 'no misleading missing store status'
+        Assert-True (-not $d.Approve.Enabled -and -not $d.Deny.Enabled -and -not $d.Revoke.Enabled) 'empty list cannot approve deny or revoke'
+        Invoke-McpDialogAction 'open'
+        Assert-True (($script:McpTestCalls -join ',') -eq 'list,open,list') 'first enrollment uses existing local admin command'
+        Assert-True ($d.Status.Text -match '5分間') 'first enrollment success shown'
+        $script:McpTestListFails = $true
+        Refresh-McpDialog
+        Assert-True (-not $d.ListValid -and -not $d.Open.Enabled -and -not $d.CloseEnrollment.Enabled -and $d.Status.Text -match '^確認失敗:') 'missing or corrupt store error fails closed'
+        $script:McpTestListFails = $false
+        Refresh-McpDialog
+        Assert-True ($d.ListValid -and $d.Open.Enabled) 'successful retry restores enrollment'
+        foreach ($state in @('stopped','off','unknown')) {
+            $script:LastSnapshot.Mcp.State = $state
+            $count = $script:McpTestCalls.Count
+            Refresh-McpDialog
+            Assert-True (-not $d.ListValid -and -not $d.Open.Enabled -and $script:McpTestCalls.Count -eq $count) "no store and $state remain disabled"
+        }
+        $script:LastSnapshot.Mcp.State = 'on'
+        $script:LastSnapshot.Mcp.Origin = 'https://other.tail.ts.net'
+        Refresh-McpDialog
+        Assert-True (-not $d.ListValid -and -not $d.Open.Enabled -and $d.Status.Text -match '^確認失敗:') 'different origin fails closed'
+        $script:LastSnapshot.Mcp.Origin = $script:McpTestOrigin
+        $script:LastSnapshot.Mcp.State = 'stopped'
+        [IO.File]::WriteAllText((Join-Path $mcpTestDir 'oauth.json'),'test-only marker')
+        Refresh-McpDialog
+        Assert-True ($d.ListValid -and -not $d.Open.Enabled -and $d.CloseEnrollment.Enabled) 'existing store remains manageable offline'
+        Write-Host 'MCP first enrollment dialog and fail-closed regression tests passed'
+    } finally {
+        $script:McpDialog = $null
+        $mcpTestForm.Dispose()
+        Remove-Item -LiteralPath $mcpTestDir -Recurse -Force
+    }
 } finally {
     if ($form) {
         Close-Toast
