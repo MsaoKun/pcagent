@@ -1,0 +1,145 @@
+package mcpprobe
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const origin = "https://example.invalid:8443"
+const redirect = "https://oauth-redirect.googleusercontent.com/r/test"
+
+type harness struct {
+	t *testing.T
+	p *Probe
+	logs *bytes.Buffer
+}
+func newHarness(t *testing.T) harness {
+	t.Helper()
+	b:=new(bytes.Buffer)
+	p,e:=New(origin,b)
+	if e!=nil{t.Fatal(e)}
+	n:=time.Date(2026,12,10,0,0,0,0,time.UTC)
+	p.now=func()time.Time{return n}
+	return harness{t,p,b}
+}
+func (h harness) req(method,path,body,kind,bearer string,status int)*httptest.ResponseRecorder{
+	h.t.Helper()
+	r:=httptest.NewRequest(method,path,strings.NewReader(body))
+	if kind!=""{r.Header.Set("Content-Type",kind)}
+	if bearer!=""{r.Header.Set("Authorization","Bearer "+bearer)}
+	w:=httptest.NewRecorder();h.p.ServeHTTP(w,r)
+	if w.Code!=status{h.t.Fatalf("%s %s: got %d, want %d",method,strings.Split(path,"?")[0],w.Code,status)}
+	return w
+}
+func obj(t *testing.T,w *httptest.ResponseRecorder)map[string]any{
+	t.Helper();var m map[string]any;if e:=json.Unmarshal(w.Body.Bytes(),&m);e!=nil{t.Fatal(e)};return m
+}
+func (h harness) register(method string)map[string]any{
+	h.t.Helper()
+	body,_:=json.Marshal(map[string]any{"redirect_uris":[]string{redirect},"client_name":"test","token_endpoint_auth_method":method})
+	return obj(h.t,h.req("POST","/oauth/register",string(body),"application/json","",201))
+}
+func (h harness) auth(cid,verifier string)(string,string){
+	h.t.Helper()
+	sum:=hash(verifier)
+	v:=url.Values{"client_id":{cid},"redirect_uri":{redirect},"response_type":{"code"},"scope":{scope},"state":{"test-state-private"},"resource":{origin+"/mcp"},"code_challenge":{base64.RawURLEncoding.EncodeToString(sum[:])},"code_challenge_method":{"S256"}}
+	w:=h.req("GET","/oauth/authorize?"+v.Encode(),"","","",303)
+	loc:=w.Header().Get("Location")
+	page:=h.req("GET",loc,"","","",200)
+	if !strings.Contains(page.Body.String(),"Waiting for local approval") || !strings.Contains(page.Body.String(),"http-equiv=\"refresh\""){h.t.Fatal("missing wait page")}
+	if strings.Contains(page.Body.String(),"test-state-private"){h.t.Fatal("state leaked to page")}
+	var rows []map[string]string
+	if e:=json.Unmarshal([]byte(h.p.Command([]string{"list"})),&rows);e!=nil{h.t.Fatal(e)}
+	for _,row:=range rows{if row["client_id"]==cid && row["decision"]=="" && row["request_id"]!=""{return loc,row["request_id"]}}
+	h.t.Fatal("missing pending request");return "",""
+}
+func (h harness) exchange(v url.Values,status int)*httptest.ResponseRecorder{
+	return h.req("POST","/oauth/token",v.Encode(),"application/x-www-form-urlencoded","",status)
+}
+func (h harness) call(token,method,params string,status int)*httptest.ResponseRecorder{
+	return h.req("POST","/mcp",`{"jsonrpc":"2.0","id":1,"method":"`+method+`","params":`+params+`}`,"application/json",token,status)
+}
+
+func TestOAuthFlowAndRevocation(t *testing.T){
+	h:=newHarness(t)
+	w:=h.call("","tools/list","{}",401)
+	if !strings.Contains(w.Header().Get("WWW-Authenticate"),origin+"/.well-known/oauth-protected-resource/mcp"){t.Fatal("metadata challenge")}
+	for _,path:=range []string{"/.well-known/oauth-protected-resource","/.well-known/oauth-protected-resource/mcp"}{
+		m:=obj(t,h.req("GET",path,"","","",200));if m["resource"]!=origin+"/mcp"{t.Fatal("resource mismatch")}
+	}
+	m:=obj(t,h.req("GET","/.well-known/oauth-authorization-server","","","",200))
+	if m["issuer"]!=origin || m["registration_endpoint"]!=origin+"/oauth/register"{t.Fatal("issuer/discovery mismatch")}
+	h.req("POST","/oauth/register",`{"redirect_uris":["`+redirect+`"]}`,"application/json","",429)
+	h.p.Command([]string{"open"})
+	h.req("POST","/oauth/register",`{"redirect_uris":["https://oauth-redirect.googleusercontent.com.evil.invalid/r/test"]}`,"application/json","",400)
+	c:=h.register("client_secret_post");cid:=c["client_id"].(string);secret:=c["client_secret"].(string)
+	c2:=h.register("client_secret_post")
+	verifier:=strings.Repeat("a",43)
+	loc,rid:=h.auth(cid,verifier)
+	h.req("GET",loc,"","","",200) // cannot approve from browser
+	h.req("POST",loc,"approve","text/plain","",404)
+	h.p.Command([]string{"approve",rid})
+	cb:=h.req("GET",loc,"","","",302)
+	u,e:=url.Parse(cb.Header().Get("Location"));if e!=nil{t.Fatal(e)}
+	if u.Scheme+"://"+u.Host+u.Path!=redirect || u.Query().Get("state")!="test-state-private"{t.Fatal("callback mismatch")}
+	raw:=u.Query().Get("code");if raw==""{t.Fatal("no code")}
+	h.req("GET",loc,"","","",410)
+	v:=url.Values{"grant_type":{"authorization_code"},"client_id":{cid},"client_secret":{secret},"code":{raw},"redirect_uri":{redirect},"resource":{origin+"/mcp"},"code_verifier":{verifier}}
+	v.Set("client_id",c2["client_id"].(string));v.Set("client_secret",c2["client_secret"].(string))
+	h.exchange(v,400)
+	v.Set("client_id",cid);v.Set("client_secret",secret);v.Set("resource","https://other.invalid/mcp");h.exchange(v,400)
+	v.Set("resource",origin+"/mcp");v.Set("code_verifier",strings.Repeat("b",43));h.exchange(v,400)
+	v.Set("code_verifier",verifier)
+	tokens:=obj(t,h.exchange(v,200));at:=tokens["access_token"].(string);rt:=tokens["refresh_token"].(string)
+	h.exchange(v,400)
+	if obj(t,h.call(at,"initialize",`{"protocolVersion":"2025-11-25"}`,200))["result"].(map[string]any)["protocolVersion"]!=protocol{t.Fatal("protocol")}
+	h.req("POST","/mcp",`{"jsonrpc":"2.0","method":"notifications/initialized"}`,"application/json",at,202)
+	if !strings.Contains(h.call(at,"tools/list","{}",200).Body.String(),"check_connection"){t.Fatal("tool missing")}
+	if !strings.Contains(h.call(at,"tools/call",`{"name":"check_connection","arguments":{}}`,200).Body.String(),"synthetic read-only result"){t.Fatal("tool failed")}
+	if !strings.Contains(h.call(at,"tools/call",`{"name":"exec","arguments":{}}`,200).Body.String(),"-32602"){t.Fatal("unexpected tool accepted")}
+	h.req("GET","/mcp","","",at,405)
+	h.req("POST","/v1/status","{}","application/json",at,404)
+	f:=url.Values{"grant_type":{"refresh_token"},"client_id":{cid},"client_secret":{secret},"refresh_token":{rt},"resource":{origin+"/mcp"}}
+	t2:=obj(t,h.exchange(f,200));at2:=t2["access_token"].(string);rt2:=t2["refresh_token"].(string)
+	if rt==rt2{t.Fatal("refresh not rotated")}
+	h.call(at,"ping","{}",401)
+	h.call(at2,"ping","{}",200)
+	h.exchange(f,400) // reuse invalidates the entire grant
+	h.call(at2,"ping","{}",401)
+	f.Set("refresh_token",rt2);h.exchange(f,400)
+	logs:=h.logs.String()
+	for _,s:=range []string{secret,raw,at,rt,at2,rt2,verifier,"test-state-private",loc}{if strings.Contains(logs,s){t.Fatal("secret in audit")}}
+	for _,s:=range []string{cid,rid,"code_exchanged","mcp_initialize","mcp_tools_list","mcp_tools_call","reuse_detected"}{if !strings.Contains(logs,s){t.Fatalf("missing audit event %s",s)}}
+}
+
+func TestLocalApprovalExpiryAndPublicClient(t *testing.T){
+	h:=newHarness(t);h.p.Command([]string{"open"})
+	c:=h.register("none");cid:=c["client_id"].(string)
+	if _,ok:=c["client_secret"];ok{t.Fatal("public client received secret")}
+	loc,rid:=h.auth(cid,strings.Repeat("z",43))
+	h.p.Command([]string{"deny",rid})
+	w:=h.req("GET",loc,"","","",302)
+	if !strings.Contains(w.Header().Get("Location"),"error=access_denied"){t.Fatal("deny callback")}
+	loc,rid=h.auth(cid,strings.Repeat("z",43))
+	h.p.now=func()time.Time{return time.Date(2026,12,10,0,6,0,0,time.UTC)}
+	if strings.Contains(h.p.Command([]string{"approve",rid}),"recorded"){t.Fatal("expired request approved")}
+	h.req("GET",loc,"","","",410)
+	h.req("POST","/oauth/register",`{"redirect_uris":["`+redirect+`"]}`,"application/json","",429)
+	h.p.Close();h.req("GET","/.well-known/oauth-authorization-server","","","",503)
+}
+
+func TestParallelRegistrationAndOrigin(t *testing.T){
+	h:=newHarness(t);h.p.Command([]string{"open"})
+	var wg sync.WaitGroup
+	for i:=0;i<8;i++{wg.Add(1);go func(){defer wg.Done();r:=httptest.NewRequest("POST","/oauth/register",strings.NewReader(`{"redirect_uris":["`+redirect+`"]}`));r.Header.Set("Content-Type","application/json");w:=httptest.NewRecorder();h.p.ServeHTTP(w,r);if w.Code!=201{t.Errorf("parallel registration: %d",w.Code)}}()}
+	wg.Wait()
+	if len(h.p.clients)!=8{t.Fatal("client registrations lost")}
+	r:=httptest.NewRequest("GET","/.well-known/oauth-authorization-server",nil);r.Header.Set("Origin","https://other.invalid");w:=httptest.NewRecorder();h.p.ServeHTTP(w,r);if w.Code!=403{t.Fatal("foreign origin accepted")}
+}

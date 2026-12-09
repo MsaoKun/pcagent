@@ -34,6 +34,8 @@ jobs:
         with:
           go-version: '1.22.x'
           cache: false
+      - name: OAuth MCP isolated probe tests
+        run: go test ./internal/mcpprobe -count=1
       - name: Windows Job Object and shutdown tests
         run: go test ./internal/server -run 'TestShutdownCancelsQueuedJobs|TestWindowsJobTree' -count=1
       - name: PowerShell 5.1 parse, encoding and mock tests
@@ -86,6 +88,7 @@ jobs:
           entries = {name: root / 'windows' / name for name in scripts}
           entries.update({name: root / 'package' / name for name in ('pcagent.exe', 'pcctl.exe')})
           entries['LICENSE'] = root / 'LICENSE'
+          entries['THIRD_PARTY_NOTICES.md'] = root / 'THIRD_PARTY_NOTICES.md'
           for name, path in entries.items():
               data = path.read_bytes()
               assert data, name
