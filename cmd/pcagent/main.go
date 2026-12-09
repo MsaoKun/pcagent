@@ -135,6 +135,7 @@ func serveWithContext(ctx context.Context, args []string) error {
 	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
+		srv.BeginShutdown()
 		return fmt.Errorf("listen %s: %w", *listen, err)
 	}
 	fmt.Fprintf(os.Stderr, "[pcagent] listening on %s (data-dir=%s, install-dir=%q)\n", *listen, *dataDir, *installDir)

@@ -74,7 +74,7 @@ func (s diskState) validate(resource string) error {
 			if k==(digest{}) || !ok || g.Revoked || !validScope(t.Scope) || !scopeSubset(t.Scope,g.Scope) || t.Expires.IsZero() || t.Expires.After(g.Expires){return bad}
 		}
 	}
-	for k,t:=range s.Spent{g,ok:=s.Grants[t.Grant];if k==(digest{}) || !ok || g.Revoked || t.Expires!=g.Expires{return bad}}
+	for k,t:=range s.Spent{g,ok:=s.Grants[t.Grant];if k==(digest{}) || !ok || g.Revoked || !t.Expires.Equal(g.Expires){return bad}}
 	return nil
 }
 
@@ -87,6 +87,7 @@ type Persistent struct {
 	mu sync.Mutex
 	slots chan struct{}
 	closed atomic.Bool
+	serverLock string
 	// Browser state is deliberately absent from oauth.json. Only the
 	// running server can finish a pending consent; restart clears it.
 	browserState map[digest]string
@@ -179,15 +180,22 @@ func (s *Persistent) transact(allowCreate,server bool,fn func()) error {
 // unfinished browser transactions, but retains grants and refresh history.
 func NewPersistent(public,dir string)(*Persistent,error){
 	s,err:=persistent(public,dir);if err!=nil{return nil,err}
+	// Only one live HTTP server may own in-memory browser state for a store.
+	s.serverLock=s.path+".server.lock"
+	if err=os.Mkdir(s.serverLock,0700);err!=nil{return nil,errors.New("OAuth server already running or lock unavailable")}
 	err=s.transact(true,false,func(){
 		s.p.openUntil=time.Time{}
 		s.p.pending=map[digest]pending{}
 		s.p.codes=map[digest]code{}
 		s.p.prune()
 	})
-	if err!=nil{return nil,err};return s,nil
+	if err!=nil{s.Close();return nil,err};return s,nil
 }
-func (s *Persistent) Close(){s.closed.Store(true)}
+func (s *Persistent) Close(){
+	if s.closed.Swap(true){return}
+	s.mu.Lock();defer s.mu.Unlock()
+	if s.serverLock!=""{_ = os.Remove(s.serverLock)}
+}
 
 // AdminPersistent is local-only; it does not create a missing store, start a
 // server or publish an HTTP management route. IDs are non-secret identifiers.

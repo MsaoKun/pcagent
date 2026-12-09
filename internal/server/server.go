@@ -91,6 +91,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	n, err := st.MarkRunningJobsUnknown()
 	if err != nil {
+		if mcp != nil { mcp.Close() }
 		return nil, err
 	}
 	if n > 0 {
