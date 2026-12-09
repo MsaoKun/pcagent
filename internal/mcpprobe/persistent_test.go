@@ -1,0 +1,200 @@
+package mcpprobe
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type persistentHarness struct { t *testing.T; dir string; s *Persistent }
+func newPersistentHarness(t *testing.T) *persistentHarness {
+	t.Helper()
+	dir:=filepath.Join(t.TempDir(),"private")
+	if e:=os.Mkdir(dir,0700);e!=nil{t.Fatal(e)}
+	h:=&persistentHarness{t:t,dir:dir}
+	h.start()
+	t.Cleanup(func(){h.s.Close()})
+	return h
+}
+func (h *persistentHarness) start(){
+	h.t.Helper()
+	s,e:=NewPersistent(origin,h.dir);if e!=nil{h.t.Fatal(e)}
+	h.s=s
+}
+func (h *persistentHarness) admin(args ...string)string{
+	h.t.Helper()
+	v,e:=AdminPersistent(origin,h.dir,args);if e!=nil{h.t.Fatal(e)};return v
+}
+func (h *persistentHarness) request(method,path,body,kind,token string,status int)*httptest.ResponseRecorder{
+	h.t.Helper()
+	r:=httptest.NewRequest(method,path,strings.NewReader(body))
+	if kind!=""{r.Header.Set("Content-Type",kind)}
+	if token!=""{r.Header.Set("Authorization","Bearer "+token)}
+	r.Header.Set("Origin",geminiOrigin)
+	w:=httptest.NewRecorder();h.s.ServeHTTP(w,r)
+	if w.Code!=status{h.t.Fatalf("%s %s: got %d want %d",method,strings.Split(path,"?")[0],w.Code,status)}
+	return w
+}
+func (h *persistentHarness) raw()[]byte{
+	h.t.Helper();b,e:=os.ReadFile(filepath.Join(h.dir,"oauth.json"));if e!=nil{h.t.Fatal(e)};return b
+}
+func (h *persistentHarness) register() (string,string){
+	h.t.Helper()
+	c:=obj(h.t,h.request("POST","/oauth/register",`{"redirect_uris":["`+redirect+`"],"token_endpoint_auth_method":"client_secret_post"}`,"application/json","",201))
+	return c["client_id"].(string),c["client_secret"].(string)
+}
+func (h *persistentHarness) authorize(cid,verifier,state string)(string,string){
+	h.t.Helper()
+	sum:=hash(verifier)
+	q:=url.Values{"client_id":{cid},"redirect_uri":{redirect},"response_type":{"code"},"scope":{allScopes},"state":{state},"resource":{origin+"/mcp"},"code_challenge":{base64.RawURLEncoding.EncodeToString(sum[:])},"code_challenge_method":{"S256"}}
+	w:=h.request("GET","/oauth/authorize?"+q.Encode(),"","","",303)
+	loc:=w.Header().Get("Location")
+	h.request("GET",loc,"","","",200)
+	var rows []map[string]string
+	if e:=json.Unmarshal([]byte(h.admin("list")),&rows);e!=nil{h.t.Fatal(e)}
+	for _,row:=range rows{if row["client_id"]==cid && row["request_id"]!=""{return loc,row["request_id"]}}
+	h.t.Fatal("pending request not visible to separate admin");return "",""
+}
+func (h *persistentHarness) exchange(v url.Values,status int)*httptest.ResponseRecorder{
+	h.t.Helper();return h.request("POST","/oauth/token",v.Encode(),"application/x-www-form-urlencoded","",status)
+}
+func (h *persistentHarness) call(at string,status int)*httptest.ResponseRecorder{
+	return h.request("POST","/mcp",`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check_connection","arguments":{}}}`,"application/json",at,status)
+}
+func (h *persistentHarness) issue()(cid,secret,at,rt,gid string){
+	h.t.Helper()
+	h.admin("open")
+	cid,secret=h.register()
+	verifier:=strings.Repeat("a",43)
+	const state="browser-state-must-not-persist"
+	loc,rid:=h.authorize(cid,verifier,state)
+	if bytes.Contains(h.raw(),[]byte(state)) || bytes.Contains(h.raw(),[]byte(loc)){h.t.Fatal("browser state or ticket persisted")}
+	h.admin("approve",rid)
+	h.admin("close")
+	cb:=h.request("GET",loc,"","","",302)
+	u,e:=url.Parse(cb.Header().Get("Location"));if e!=nil{h.t.Fatal(e)}
+	if u.Query().Get("state")!=state{h.t.Fatal("admin transaction lost original browser state")}
+	raw:=u.Query().Get("code")
+	v:=url.Values{"grant_type":{"authorization_code"},"client_id":{cid},"client_secret":{secret},"redirect_uri":{redirect},"code":{raw},"code_verifier":{verifier}}
+	h.exchange(v,400) // authorization code still requires an explicit resource
+	v.Set("resource",origin+"/mcp")
+	tokens:=obj(h.t,h.exchange(v,200))
+	at,rt=tokens["access_token"].(string),tokens["refresh_token"].(string)
+	h.exchange(v,400)
+	if tokens["scope"]!=allScopes{h.t.Fatal("dual scope not preserved")}
+	var rows []map[string]string
+	if e=json.Unmarshal([]byte(h.admin("list")),&rows);e!=nil{h.t.Fatal(e)}
+	for _,row:=range rows{if row["client_id"]==cid && row["grant_id"]!=""{gid=row["grant_id"]}}
+	if gid==""{h.t.Fatal("grant not listed")}
+	for _,v:=range []string{secret,at,rt,raw,verifier,state,loc}{if bytes.Contains(h.raw(),[]byte(v)){h.t.Fatal("secret persisted")}}
+	b:=h.raw()
+	for _,v:=range []string{secret,at,rt}{d:=hash(v);enc,_:=d.MarshalText();if !bytes.Contains(b,enc){h.t.Fatal("expected hash missing")}}
+	return
+}
+
+func TestPersistentRestartRefreshAndRevocation(t *testing.T){
+	h:=newPersistentHarness(t)
+	if _,err:=NewPersistent(origin,h.dir);err==nil{t.Fatal("second server accepted")}
+	cid,secret,at,rt,gid:=h.issue()
+	_,_,other,_,otherGrant:=h.issue()
+	h.call(at,200);h.call(other,200)
+	h.s.Close();h.start()
+	h.call(at,200)
+	h.call(other,200)
+	h.request("POST","/oauth/register",`{"redirect_uris":["`+redirect+`"]}`,"application/json","",429)
+	// An explicitly wrong/empty resource must not consume the refresh token.
+	v:=url.Values{"grant_type":{"refresh_token"},"client_id":{cid},"client_secret":{secret},"refresh_token":{rt},"resource":{"https://wrong.invalid/mcp"}}
+	h.exchange(v,400);v.Set("resource","");h.exchange(v,400)
+	v.Del("resource")
+	tokens:=obj(t,h.exchange(v,200))
+	newAT,newRT:=tokens["access_token"].(string),tokens["refresh_token"].(string)
+	if newRT==rt || tokens["scope"]!=allScopes{t.Fatal("refresh did not rotate or lost scope")}
+	h.call(at,401);h.call(newAT,200)
+	h.s.Close();h.start()
+	h.call(newAT,200)
+	h.exchange(v,400) // spent hash survived restart, revokes the grant
+	h.call(newAT,401)
+	v.Set("refresh_token",newRT);h.exchange(v,400)
+	h.call(other,200)
+	h.admin("revoke",otherGrant)
+	h.call(other,401)
+	h.s.Close();h.start();h.call(other,401)
+	if _,err:=AdminPersistent("https://wrong.invalid",h.dir,[]string{"list"});err==nil{t.Fatal("cross-resource admin accepted")}
+	b,e:=os.ReadFile(filepath.Join(h.dir,"audit.jsonl"));if e!=nil{t.Fatal(e)}
+	for _,s:=range []string{cid,gid,otherGrant,"code_exchanged","rotated","reuse_detected","revoke","mcp_tools_call"}{if !bytes.Contains(b,[]byte(s)){t.Fatalf("missing audit %s",s)}}
+	for _,s:=range []string{secret,at,rt,newAT,newRT,other}{if bytes.Contains(b,[]byte(s)){t.Fatal("secret in audit")}}
+	if _,err:=AdminPersistent(origin,h.dir,[]string{"revoke","unknown"});err==nil{t.Fatal("unknown grant success")}
+}
+
+func TestPersistentRestartClearsPending(t *testing.T){
+	h:=newPersistentHarness(t);h.admin("open")
+	cid,_:=h.register()
+	loc,rid:=h.authorize(cid,strings.Repeat("a",43),"ephemeral")
+	h.admin("approve",rid)
+	h.s.Close();h.start()
+	h.request("GET",loc,"","","",410)
+	if _,err:=AdminPersistent(origin,h.dir,[]string{"approve",rid});err==nil{t.Fatal("stale consent accepted")}
+	h.request("POST","/oauth/register",`{"redirect_uris":["`+redirect+`"]}`,"application/json","",429)
+}
+
+func TestPersistentStoreFailureIsClosed(t *testing.T){
+	h:=newPersistentHarness(t);_,_,at,_,_:=h.issue()
+	path:=filepath.Join(h.dir,"oauth.json")
+	original:=h.raw()
+	if e:=os.Mkdir(path+".lock",0700);e!=nil{t.Fatal(e)}
+	h.call(at,503)
+	if _,err:=AdminPersistent(origin,h.dir,[]string{"list"});err==nil{t.Fatal("admin ignored lock")}
+	if e:=os.Remove(path+".lock");e!=nil{t.Fatal(e)}
+	h.call(at,200)
+	if e:=os.WriteFile(path,[]byte("{bad json"),0600);e!=nil{t.Fatal(e)}
+	h.call(at,503)
+	if _,err:=AdminPersistent(origin,h.dir,[]string{"open"});err==nil{t.Fatal("admin silently reset corruption")}
+	if e:=os.WriteFile(path,original,0600);e!=nil{t.Fatal(e)}
+	h.call(at,200)
+	if e:=os.Remove(path);e!=nil{t.Fatal(e)}
+	h.call(at,503)
+	if _,err:=AdminPersistent(origin,h.dir,[]string{"open"});err==nil{t.Fatal("admin created missing state")}
+	if _,e:=os.Stat(path);!os.IsNotExist(e){t.Fatal("missing store silently recreated")}
+}
+
+func TestPersistentConcurrentRefresh(t *testing.T){
+	h:=newPersistentHarness(t)
+	cid,secret,_,rt,_:=h.issue()
+	v:=url.Values{"grant_type":{"refresh_token"},"client_id":{cid},"client_secret":{secret},"refresh_token":{rt}}
+	var wg sync.WaitGroup
+	responses:=make(chan *httptest.ResponseRecorder,2)
+	for i:=0;i<2;i++{wg.Add(1);go func(){defer wg.Done();r:=httptest.NewRequest("POST","/oauth/token",strings.NewReader(v.Encode()));r.Header.Set("Content-Type","application/x-www-form-urlencoded");w:=httptest.NewRecorder();h.s.ServeHTTP(w,r);responses<-w}()}
+	wg.Wait();close(responses)
+	var at string;bad:=0
+	for w:=range responses{switch w.Code{case 200:at=obj(t,w)["access_token"].(string);case 400:bad++;default:t.Fatalf("unexpected refresh status %d",w.Code)}}
+	if at=="" || bad!=1{t.Fatal("refresh did not serialize")}
+	h.call(at,401)
+}
+
+func TestPersistentExpiredAccess(t *testing.T){
+	h:=newPersistentHarness(t);_,_,at,_,_:=h.issue()
+	h.s.p.now=func()time.Time{return time.Now().Add(2*time.Hour)}
+	h.call(at,401)
+}
+
+// A failed state write must not release freshly issued client secrets.
+func TestPersistentCommitBeforeResponse(t *testing.T){
+	h:=newPersistentHarness(t);h.admin("open")
+	before:=h.raw()
+	h.s.writeState=func([]byte)error{return errors.New("injected write failure")}
+	w:=h.request("POST","/oauth/register",`{"redirect_uris":["`+redirect+`"]}`,"application/json","",503)
+	if strings.Contains(w.Body.String(),"client_secret") || strings.Contains(w.Body.String(),"client_id"){t.Fatal("uncommitted credentials returned")}
+	if !bytes.Equal(before,h.raw()){t.Fatal("failed transaction persisted credentials")}
+	h.s.writeState=h.s.save
+	cid,_:=h.register()
+	if cid==""{t.Fatal("store did not recover after transient failure")}
+}

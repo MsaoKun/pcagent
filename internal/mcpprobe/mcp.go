@@ -24,7 +24,7 @@ func (p *Probe) mcp(w http.ResponseWriter,r *http.Request) {
 	a:=strings.Fields(r.Header.Get("Authorization"))
 	if len(r.Header.Values("Authorization"))!=1 || len(a)!=2 || !strings.EqualFold(a[0],"Bearer"){p.event("mcp","missing_auth","","","");p.unauthorized(w);return}
 	t,ok:=p.access[hash(a[1])];g,valid:=p.grants[t.Grant]
-	if !ok || !valid || g.Revoked{p.event("mcp","invalid_auth","","","");p.unauthorized(w);return}
+	if !ok || !valid || g.Revoked || g.Resource!=p.resource{p.event("mcp","invalid_auth","","","");p.unauthorized(w);return}
 	// The only tool is read-only. A write-only token does not authorize it;
 	// even dual-scope tokens cannot access any PC operation.
 	if !scopeSubset(scope,t.Scope) || !scopeSubset(t.Scope,g.Scope){
