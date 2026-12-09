@@ -46,6 +46,16 @@ try {
     [IO.File]::WriteAllText($path, $legacy)
     $actual = @(Get-PcagentConnections -Now $now)
     Assert-True ($actual.Count -eq 1 -and $actual[0].EndsWith('  2001:db8::42')) 'legacy IPv6 and cutoff boundary'
+    $mcpRows = @(
+        $legacy,
+        '{"time":"2026-12-06T11:59:59Z","client_ip":"192.0.2.20","method":"MCP","path":"pc_status","result":"accepted","grant_id":"grant_test","client_id":"cli_test"}',
+        '{"time":"2026-12-06T12:00:00Z","client_ip":"192.0.2.21","method":"MCP","path":"mcp_tools_call","result":"accepted","grant_id":"grant_test","client_id":"cli_test"}',
+        '{"time":"2026-12-06T12:00:00Z","client_ip":"192.0.2.22","method":"MCP","path":"pc_read","result":"reject:invalid_arguments","grant_id":"grant_test","client_id":"cli_test"}',
+        '{"time":"2026-12-06T12:00:00Z","client_ip":"192.0.2.23","method":"EXEC","path":"pc_exec","result":"succeeded","grant_id":"grant_test","client_id":"cli_test"}'
+    )
+    [IO.File]::WriteAllLines($path,[string[]]$mcpRows)
+    $actual = @(Get-PcagentConnections -Now $now)
+    Assert-True ($actual.Count -eq 2 -and $actual[0].EndsWith('  192.0.2.20') -and $actual[1].EndsWith('  2001:db8::42')) 'MCP and REST share recent list; rejected and protocol-only events excluded'
     function Get-PcagentRuntimeState { return [pscustomobject]@{ Stopped = $true } }
     function Get-TailscaleFunnelState { return 'off' }
     function Get-FunnelUrl { return '' }

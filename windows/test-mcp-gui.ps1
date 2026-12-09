@@ -1,0 +1,153 @@
+﻿# Isolated MCP settings/startup/admin tests. No real processes or Funnel changes.
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'pcagent-common.ps1')
+function Assert-Equal($Actual, $Expected, [string]$Name) {
+    if ($Actual -cne $Expected) { throw "$Name failed: expected $Expected, got $Actual" }
+}
+function Assert-Throws([scriptblock]$Action, [string]$Name) {
+    $failed = $false
+    try { [void](& $Action) } catch { $failed = $true }
+    if (-not $failed) { throw "$Name did not fail" }
+}
+$root = Join-Path ([IO.Path]::GetTempPath()) ('pcagent-mcp-gui-' + [guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($root)
+$script:Root = $root
+function Get-ScriptRoot { return $script:Root }
+try {
+    $cfg = Get-PcagentConfig
+    Assert-Equal $cfg['MCP_ENABLED'] 'false' 'missing settings default'
+    $settings = Get-SettingsPath
+    [IO.File]::WriteAllText($settings, "INSTALL_DIR=.`nDATA_DIR=data`nKEY_FOLDER=drive`nFUNNEL_URL=https://override.invalid/`n", (New-Object Text.UTF8Encoding($true)))
+    $cfg = Get-PcagentConfig
+    Assert-Equal $cfg['MCP_ENABLED'] 'false' 'legacy settings default'
+    $oldFolder = $cfg['KEY_FOLDER']
+    foreach ($bad in @('', 'http://node.tail.ts.net/', 'https://node.tail.ts.net:8443/', 'https://node.tail.ts.net/mcp', 'https://node.tail.ts.net/?x=1', 'https://x@node.tail.ts.net/', 'https://example.invalid/')) {
+        Assert-Equal (Get-PcagentMcpOrigin -Url $bad) '' "reject non-Funnel origin $bad"
+    }
+    Assert-Equal (Get-PcagentMcpOrigin -Url 'https://node.tail.ts.net/') 'https://node.tail.ts.net' 'canonical machine origin'
+    $script:Calls = @()
+    $script:MachineURL = 'https://node.tail.ts.net/'
+    $script:Stopped = $true
+    $script:Running = $false
+    $script:Funnel = 'off'
+    $script:Ready = $true
+    $script:View = 'on'
+    $script:AdminExit = 0
+    $script:AdminOutput = '[]'
+    function Get-FunnelUrl {
+        param([switch]$Actual)
+        if ($Actual) { return $script:MachineURL }
+        return (Get-PcagentConfig)['FUNNEL_URL']
+    }
+    function Get-PcagentRuntimeState {
+        return [pscustomobject]@{ Stopped=$script:Stopped; Running=$script:Running; ProcessIds=@(); ProcessUnknown=$false; Port='closed' }
+    }
+    function Get-TailscaleFunnelState { return $script:Funnel }
+    function Get-ExePath { param([string]$Name) return (Join-Path $script:Root $Name) }
+    function Start-Process {
+        param($FilePath,$ArgumentList,$WorkingDirectory,$WindowStyle)
+        $script:Calls += [pscustomobject]@{ Kind='start'; Args=$ArgumentList }
+    }
+    function Wait-PcagentRuntime {
+        param([bool]$WantRunning)
+        return [pscustomobject]@{ Running=$script:Ready; Stopped=(-not $script:Ready) }
+    }
+    function Get-PcagentMcpView {
+        param($Config,$Runtime,$Origin)
+        return [pscustomobject]@{ State=$script:View; Origin=$Origin }
+    }
+    function Get-Command {
+        [CmdletBinding()]param([string]$Name, $CommandType)
+        return [pscustomobject]@{ Source='mock-tailscale.exe' }
+    }
+    function Invoke-Captured {
+        param($FilePath,$ArgumentList,$TimeoutMs,[switch]$Utf8Output)
+        $script:Calls += [pscustomobject]@{ Kind='native'; Args=@($ArgumentList); Utf8=[bool]$Utf8Output }
+        if ($ArgumentList[0] -eq 'funnel') {
+            $script:Funnel = 'on'
+            return [pscustomobject]@{ ExitCode=0; Output=''; Error='' }
+        }
+        return [pscustomobject]@{ ExitCode=$script:AdminExit; Output=$script:AdminOutput; Error='not for display' }
+    }
+    [IO.File]::WriteAllText((Get-ExePath 'pcagent.exe'),'test only')
+    $r = Start-PcagentServer -KeepFunnelOff
+    Assert-Equal $r.Ok $true 'legacy start'
+    Assert-Equal ($script:Calls[-1].Args -match '--mcp-public-url') $false 'disabled no MCP flag'
+    $script:Calls = @()
+    $cfg = Set-PcagentMcpEnabled -Enabled $true
+    Assert-Equal $cfg['MCP_ENABLED'] 'true' 'enable saved'
+    Assert-Equal (Get-PcagentConfig)['MCP_ENABLED'] 'true' 'enable persisted'
+    Assert-Equal (Get-PcagentConfig)['KEY_FOLDER'] $oldFolder 'key folder retained'
+    Assert-Equal (Get-PcagentConfig)['FUNNEL_URL'] 'https://override.invalid/' 'handoff override retained'
+    Assert-Equal $script:Calls.Count 0 'saving never launches or publishes'
+    Assert-Equal (Get-PcagentMcpOrigin) 'https://node.tail.ts.net' 'ignore handoff URL'
+    $r = Start-PcagentServer -KeepFunnelOff
+    Assert-Equal $r.Ok $true 'MCP local start'
+    Assert-Equal ($script:Calls[-1].Args -match '--mcp-public-url\s+https://node\.tail\.ts\.net(?:\s|$)') $true 'actual machine flag'
+    Assert-Equal $script:Funnel 'off' 'local start stays private'
+    $script:View = 'unknown'
+    $script:Calls = @()
+    $r = Start-PcagentServer
+    Assert-Equal $r.Ok $false 'unverified issuer blocks publication'
+    Assert-Equal @($script:Calls | Where-Object Kind -eq 'native').Count 0 'no Funnel action after verification failure'
+    $script:View = 'on'
+    $script:MachineURL = ''
+    $script:Calls = @()
+    $r = Start-PcagentServer
+    Assert-Equal $r.Ok $false 'missing URL fails closed'
+    Assert-Equal $script:Calls.Count 0 'no launch without URL'
+    $script:MachineURL = 'https://node.tail.ts.net/'
+    $script:Stopped = $false
+    $script:Running = $true
+    Assert-Throws { Set-PcagentMcpEnabled -Enabled $false } 'running change rejected'
+    Assert-Equal (Get-PcagentConfig)['MCP_ENABLED'] 'true' 'running setting unchanged'
+    $script:Running = $false
+    $script:Stopped = $true
+    [void](Set-PcagentMcpEnabled -Enabled $false)
+    Assert-Equal (Get-PcagentConfig)['MCP_ENABLED'] 'false' 'disabled saved'
+    $script:Stopped = $false
+    $script:Running = $true
+    $script:View = 'on'
+    $script:Calls = @()
+    $r = Start-PcagentServer
+    Assert-Equal $r.Ok $false 'disabled setting cannot publish existing enabled runtime'
+    Assert-Equal $script:Calls.Count 0 'no publication on runtime mismatch'
+    $script:View = 'off'
+    $r = Start-PcagentServer
+    Assert-Equal $r.Ok $true 'disabled existing runtime can be published'
+    $script:Funnel = 'off'
+    $script:Stopped = $true
+    $script:Running = $false
+    $script:Calls = @()
+    $id = 'req_' + ('a' * 43)
+    $gid = 'grant_' + ('b' * 43)
+    $script:AdminOutput = '[{"request_id":"' + $id + '","client_name_unverified":"日本語"}]'
+    $rows = @(Invoke-PcagentMcpAdmin -Action list)
+    Assert-Equal $rows.Count 1 'list count'
+    Assert-Equal $rows[0].request_id $id 'full request id'
+    Assert-Equal $rows[0].client_name_unverified '日本語' 'JSON list'
+    $argsList = $script:Calls[-1].Args
+    Assert-Equal ($argsList -join '|') ("admin|mcp|--data-dir|" + (Get-PcagentConfig)['DATA_DIR'] + "|--public-url|https://node.tail.ts.net|list") 'exact local command'
+    Assert-Equal $script:Calls[-1].Utf8 $true 'UTF8 output'
+    foreach ($action in @('open','close')) { [void](Invoke-PcagentMcpAdmin -Action $action) }
+    foreach ($action in @('approve','deny')) {
+        [void](Invoke-PcagentMcpAdmin -Action $action -Id $id)
+        Assert-Equal $script:Calls[-1].Args[-1] $id 'request id passed unchanged'
+    }
+    [void](Invoke-PcagentMcpAdmin -Action revoke -Id $gid)
+    Assert-Equal $script:Calls[-1].Args[-1] $gid 'grant id passed unchanged'
+    $count = $script:Calls.Count
+    Assert-Throws { Invoke-PcagentMcpAdmin -Action revoke -Id $id } 'wrong id kind'
+    Assert-Throws { Invoke-PcagentMcpAdmin -Action approve -Id '--help' } 'invalid id'
+    Assert-Throws { Invoke-PcagentMcpAdmin -Action open -Id $id } 'unexpected id'
+    Assert-Throws { Invoke-PcagentMcpAdmin -Action list -Origin 'https://override.invalid' } 'invalid origin'
+    Assert-Equal $script:Calls.Count $count 'invalid admin input never dispatched'
+    $script:AdminExit = 1
+    Assert-Throws { Invoke-PcagentMcpAdmin -Action list } 'native failure'
+    $script:AdminExit = 0
+    $script:AdminOutput = '{}'
+    Assert-Throws { Invoke-PcagentMcpAdmin -Action list } 'invalid list shape'
+    Write-Host 'MCP GUI common-function tests passed'
+} finally {
+    Remove-Item -LiteralPath $root -Recurse -Force
+}

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -150,10 +151,10 @@ func TestPersistentStoreFailureIsClosed(t *testing.T){
 	h:=newPersistentHarness(t);_,_,at,_,_:=h.issue()
 	path:=filepath.Join(h.dir,"oauth.json")
 	original:=h.raw()
-	if e:=os.Mkdir(path+".lock",0700);e!=nil{t.Fatal(e)}
+	unlock,e:=lockFile(path+".lock");if e!=nil{t.Fatal(e)}
 	h.call(at,503)
 	if _,err:=AdminPersistent(origin,h.dir,[]string{"list"});err==nil{t.Fatal("admin ignored lock")}
-	if e:=os.Remove(path+".lock");e!=nil{t.Fatal(e)}
+	unlock()
 	h.call(at,200)
 	if e:=os.WriteFile(path,[]byte("{bad json"),0600);e!=nil{t.Fatal(e)}
 	h.call(at,503)
@@ -197,4 +198,44 @@ func TestPersistentCommitBeforeResponse(t *testing.T){
 	h.s.writeState=h.s.save
 	cid,_:=h.register()
 	if cid==""{t.Fatal("store did not recover after transient failure")}
+}
+
+func TestPersistentLockProcessHelper(t *testing.T){
+	if len(os.Args)<4 || os.Args[len(os.Args)-3]!="pcagent-lock-helper"{return}
+	path,marker:=os.Args[len(os.Args)-2],os.Args[len(os.Args)-1]
+	unlock,e:=lockFile(path);if e!=nil{t.Fatal(e)};defer unlock()
+	if e=os.WriteFile(marker,[]byte("ready"),0600);e!=nil{t.Fatal(e)}
+	time.Sleep(30*time.Second)
+}
+
+func TestPersistentLockReleasedAfterForcedExit(t *testing.T){
+	h:=newPersistentHarness(t);_,_,at,_,_:=h.issue()
+	h.s.Close()
+	exe,e:=os.Executable();if e!=nil{t.Fatal(e)}
+	for _,suffix:=range []string{".lock",".server.lock"}{
+		path:=filepath.Join(h.dir,"oauth.json"+suffix)
+		marker:=filepath.Join(h.dir,"marker"+suffix)
+		cmd:=exec.Command(exe,"-test.run=^TestPersistentLockProcessHelper$","--","pcagent-lock-helper",path,marker)
+		if e=cmd.Start();e!=nil{t.Fatal(e)}
+		func(){
+			defer func(){if cmd.ProcessState==nil{_ = cmd.Process.Kill();_ = cmd.Wait()}}()
+			deadline:=time.Now().Add(10*time.Second)
+			for {if _,e=os.Stat(marker);e==nil{break};if time.Now().After(deadline){t.Fatal("lock helper failed")};time.Sleep(25*time.Millisecond)}
+			if u,e:=lockFile(path);e==nil{u();t.Fatal("second owner acquired lock")}
+			if e=cmd.Process.Kill();e!=nil{t.Fatal(e)}
+			_ = cmd.Wait()
+			u,e:=lockFile(path);if e!=nil{t.Fatal("forced exit did not release lock",e)};u()
+		}()
+	}
+	h.start()
+	h.call(at,200)
+}
+
+func TestPersistentShortContentionRecovers(t *testing.T){
+	h:=newPersistentHarness(t);_,_,at,_,_:=h.issue()
+	unlock,e:=lockFile(filepath.Join(h.dir,"oauth.json.lock"));if e!=nil{t.Fatal(e)}
+	done:=make(chan struct{})
+	go func(){time.Sleep(100*time.Millisecond);unlock();close(done)}()
+	h.call(at,200)
+	<-done
 }

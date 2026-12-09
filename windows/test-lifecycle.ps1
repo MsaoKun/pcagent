@@ -21,6 +21,7 @@ $script:Stopped = $true
 $script:Running = $true
 function Get-PcagentProcessState { return [pscustomobject]@{ Ids = @(1234); Unknown = $false } }
 function Get-TailscaleFunnelState { return $script:Funnel }
+function Get-PcagentMcpView { return [pscustomobject]@{ State='off' } }
 function Get-PcagentConfig { return @{ LISTEN = '127.0.0.1:18787'; DATA_DIR = 'mock-data'; INSTALL_DIR = 'mock-install' } }
 function Get-ExePath { param([string]$Name); return "mock-$Name" }
 function Test-Path { param([string]$LiteralPath); return $LiteralPath -eq 'mock-pcagent.exe' }

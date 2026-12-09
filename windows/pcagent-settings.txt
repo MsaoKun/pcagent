@@ -9,3 +9,5 @@ VM_KEYS_DIR=vm-keys
 KEY_FOLDER=pcagent-keys
 LISTEN=127.0.0.1:18787
 FUNNEL_URL=
+# MCP は既定で無効。GUI の MCP 管理から停止中に変更できます。
+MCP_ENABLED=false
