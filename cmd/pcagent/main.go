@@ -63,6 +63,8 @@ func main() {
 		err = runServe(os.Args[2:])
 	case "admin":
 		err = runAdmin(os.Args[2:])
+	case "mcp-probe":
+		err = runMCPProbe(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -80,6 +82,7 @@ func usage() {
 Commands:
   serve      run the HTTP server (bind to loopback; expose via Tailscale Funnel)
   admin      local-only management (keys/tokens); not reachable via the API
+  mcp-probe  isolated read-only OAuth/MCP interoperability test (opt-in)
 
 Run 'pcagent serve -h' or 'pcagent admin -h' for options.
 `)
