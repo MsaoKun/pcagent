@@ -85,6 +85,8 @@ $btnCopy.Location = New-Object System.Drawing.Point(24, $script:rowY)
 $btnCopy.Size = New-Object System.Drawing.Size(220, 28)
 $btnCopy.Add_Click({
     try {
+        $linkStatus = Get-PcagentLinkStatus
+        if ($linkStatus.State -ne 'matched') { Set-Status 'Drive の鍵と登録の一致を確認してください（リンク・コピー未完了）'; return }
         $text = Get-HandoffText
         [System.Windows.Forms.Clipboard]::SetText($text)
         Set-Status 'AI に渡す案内をコピーしました（鍵ファイル本体は vm-keys から Drive へ）'

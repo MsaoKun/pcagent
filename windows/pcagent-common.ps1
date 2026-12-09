@@ -96,6 +96,7 @@ function Get-PcagentConfig {
     else {
         Initialize-PcagentConfigFile
     }
+    $cfg['KEY_FOLDER'] = Resolve-ScriptPath $cfg['KEY_FOLDER']
     return $cfg
 }
 
@@ -151,7 +152,17 @@ function Set-PcagentConfigFile {
             [void]$sb.AppendLine("$k=$v")
         }
     }
-    [System.IO.File]::WriteAllText($path, $sb.ToString(), (New-Object System.Text.UTF8Encoding($true)))
+    $temp = $path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    $backup = $temp + '.bak'
+    try {
+        [IO.File]::WriteAllText($temp, $sb.ToString(), (New-Object System.Text.UTF8Encoding($true)))
+        if ([IO.File]::Exists($path)) { [IO.File]::Replace($temp, $path, $backup) }
+        else { [IO.File]::Move($temp, $path) }
+    } finally {
+        foreach ($file in @($temp,$backup)) {
+            if ([IO.File]::Exists($file)) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+        }
+    }
 }
 
 # ---------------------------------------------------------------- 実行ヘルパー
@@ -1099,7 +1110,7 @@ function Get-PcagentLinkStatus {
     if (-not $probe.Ok) { return [pscustomobject]@{ State='warning'; Message=$probe.Message } }
     $old = Read-KeyInfo
     if ($probe.State -eq 'registered' -and $probe.KeyId -ceq $old['CREDENTIAL_ID'] -and
-        $probe.Expires -eq $old['EXPIRES'] -and (-not $old['LINK_FOLDER'] -or $old['LINK_FOLDER'] -eq $cfg['KEY_FOLDER'])) {
+        $probe.Expires -eq $old['EXPIRES'] -and $old['LINK_FOLDER'] -eq $cfg['KEY_FOLDER']) {
         return [pscustomobject]@{ State='matched'; Message='鍵フォルダ・登録一致' }
     }
     if ($probe.State -eq 'legacy') {
@@ -1116,6 +1127,7 @@ function Invoke-PcagentFolderRelink {
         $cfg = Get-PcagentConfig
         $next = $cfg.Clone()
         $next['KEY_FOLDER'] = Resolve-ScriptPath $Folder
+        if ($ExpectedId -and $next['KEY_FOLDER'] -ne $cfg['KEY_FOLDER']) { throw 'configured folder changed' }
         if (Test-PcagentRotationPending -Config $cfg) { throw 'rotation pending' }
         $probe = Get-PcagentFolderLink -Config $next
         if (-not $probe.Ok) { return $probe }
@@ -1137,6 +1149,7 @@ function Invoke-PcagentFolderRelink {
         if ($funnel -notin @('on','off') -or ($state.Stopped -and $funnel -eq 'on')) { throw 'publication unknown' }
         $phase = '旧鍵失効・新鍵登録'
         $expiry = ([datetime]::ParseExact($ExpiresDate,'yyyy-MM-dd',$null)).ToString('yyyy-MM-dd') + 'T00:00:00Z'
+        if (Test-PcagentRotationPending -Config $cfg) { throw 'rotation pending' }
         $linked = Get-PcagentFolderLink -Config $next -Register -Expires $expiry -PreviousId $old['CREDENTIAL_ID'] -ExpectedId $probe.KeyId -AllowLegacy:$AllowLegacy
         if (-not $linked.Ok) { return $linked }
         $switched = $true
