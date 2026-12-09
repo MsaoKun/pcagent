@@ -41,3 +41,7 @@ Authorization and code exchange still require exact resource. Refresh may omit r
 CI covers default-disabled routes, origin-bound store, cross-process-equivalent admin transactions, hash-only persistence, restart continuity, pending invalidation, missing/corrupt/busy store, expiry, rotation/reuse after restart, grant-specific revocation, resource omission and mismatches, concurrent refresh, and existing REST regressions. CI does not prove actual Gemini refresh or device-level ACL/rollback behavior.
 
 Use a separate test data directory and loopback port with a test build, not the deployed 443 installation, if the operator chooses to repeat real-device acceptance. Use the device browser. Confirm grant survives a graceful restart and is immediately rejected after local revoke, and observe real refresh if possible without disclosing credentials. Scheduled tasks and interactive Task availability must be reported separately.
+
+## PR 3 follow-up
+
+The integrated server's operation catalog and new-grant consent are now described in [MCP-OPERATIONS.md](MCP-OPERATIONS.md). This PR 2 document describes the read-only foundation at the PR 2 baseline. The standalone probe and legacy probe-only grants remain synthetic-only. No real operations are granted on upgrade without fresh consent.

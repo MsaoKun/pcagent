@@ -20,7 +20,7 @@ type operation struct{
 	method,path string
 	handler func(*Server,http.ResponseWriter,*http.Request)
 }
-func str(description string)map[string]any{return map[string]any{"type":"string","description":description}}
+func schemaString(description string)map[string]any{return map[string]any{"type":"string","description":description}}
 func tool(name,description,scope string,properties map[string]any,required []string,readOnly,destructive,idempotent,openWorld bool)mcpprobe.Tool{
 	if properties==nil{properties=map[string]any{}}
 	schema:=map[string]any{"type":"object","properties":properties,"additionalProperties":false}
@@ -31,15 +31,15 @@ const readScope="mcp:read"
 const writeScope="mcp:write"
 
 func operations() []operation{
-	path:=map[string]any{"path":str("Path on the PC. Existing protected-directory rules apply.")}
+	path:=map[string]any{"path":schemaString("Path on the PC. Existing protected-directory rules apply.")}
 	jobID:=map[string]any{"type":"string","description":"Existing job ID (8–64 letters, digits, underscores or hyphens).","minLength":8,"maxLength":64,"pattern":"^[A-Za-z0-9_-]+$"}
 	return []operation{
 		{tool("pc_status","Read the pcagent server status.",readScope,nil,nil,true,false,true,false),"POST","/v1/status",(*Server).handleStatus},
-		{tool("pc_ls","List the contents of a directory on the PC.",readScope,path,[]string{"path"},true,false,true,false),"POST","/v1/files/list",(*Server).handleFilesList},
-		{tool("pc_read","Read a text file on the PC.",readScope,path,[]string{"path"},true,false,true,false),"POST","/v1/files/read",(*Server).handleFilesRead},
-		{tool("pc_write","Write text to a file on the PC; replaces existing content.",writeScope,map[string]any{"path":path["path"],"content":str("Complete text to write (empty string is allowed)."),"mkdir":map[string]any{"type":"boolean","description":"Create parent directories when needed."}},[]string{"path","content"},false,true,true,false),"POST","/v1/files/write",(*Server).handleFilesWrite},
-		{tool("pc_delete","Remove a file or empty directory on the PC. This can permanently delete data.",writeScope,path,[]string{"path"},false,true,true,false),"POST","/v1/files/delete",(*Server).handleFilesDelete},
-		{tool("pc_exec","Submit an asynchronous command on the PC as the server account. Can change files, processes and external systems. Supply a unique stable job_id; retry the identical arguments with the same ID, then poll pc_job. Do not wait for execution in this call.",readScope+" "+writeScope,map[string]any{"job_id":jobID,"command":map[string]any{"type":"array","items":map[string]any{"type":"string"},"minItems":1,"description":"Executable followed by separate arguments, as in pcctl."},"cwd":str("Working directory; omit for the server default."),"timeout":map[string]any{"type":"integer","description":"Execution timeout in seconds; 0 or omission uses the existing server default."}},[]string{"job_id","command"},false,true,true,true),"POST","/v1/exec",(*Server).handleExec},
+		{tool("pc_ls","List the contents of a directory on the PC.",readScope,path,[]string{"path"},true,false,true,true),"POST","/v1/files/list",(*Server).handleFilesList},
+		{tool("pc_read","Read a text file on the PC.",readScope,path,[]string{"path"},true,false,true,true),"POST","/v1/files/read",(*Server).handleFilesRead},
+		{tool("pc_write","Write text to a file on the PC; replaces existing content.",writeScope,map[string]any{"path":path["path"],"content":schemaString("Complete text to write (empty string is allowed)."),"mkdir":map[string]any{"type":"boolean","description":"Create parent directories when needed."}},[]string{"path","content"},false,true,true,true),"POST","/v1/files/write",(*Server).handleFilesWrite},
+		{tool("pc_delete","Remove a file or empty directory on the PC. This can permanently delete data.",writeScope,path,[]string{"path"},false,true,true,true),"POST","/v1/files/delete",(*Server).handleFilesDelete},
+		{tool("pc_exec","Submit an asynchronous command on the PC as the server account. Can change files, processes and external systems. Supply a unique stable job_id; retry the identical arguments with the same ID, then poll pc_job. Do not wait for execution in this call.",readScope+" "+writeScope,map[string]any{"job_id":jobID,"command":map[string]any{"type":"array","items":map[string]any{"type":"string"},"minItems":1,"description":"Executable followed by separate arguments, as in pcctl."},"cwd":schemaString("Working directory; omit for the server default."),"timeout":map[string]any{"type":"integer","description":"Execution timeout in seconds; 0 or omission uses the existing server default."}},[]string{"job_id","command"},false,true,true,true),"POST","/v1/exec",(*Server).handleExec},
 		{tool("pc_jobs","List the existing shared job store (REST and MCP).",readScope,nil,nil,true,false,true,false),"GET","/v1/jobs",(*Server).handleJobsList},
 		{tool("pc_job","Read status and output for an existing job ID.",readScope,map[string]any{"job_id":jobID},[]string{"job_id"},true,false,true,false),"GET","/v1/jobs/",(*Server).handleJobsSub},
 		{tool("pc_cancel","Request cancellation of an existing pending or running job, using the existing process-tree cancellation.",writeScope,map[string]any{"job_id":jobID},[]string{"job_id"},false,true,true,false),"POST","/v1/jobs/",(*Server).handleJobsSub},

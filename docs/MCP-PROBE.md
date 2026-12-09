@@ -37,3 +37,5 @@ References:
 - https://developers.google.com/connected-apps/mcp/oauth
 - https://developers.google.com/connected-apps/mcp/server-optimization
 - https://github.com/kuraneko1/gemini-desktop-commander-mcp/tree/c47a6a8496ab16252b587a8db16ce51964c2d896
+
+PR 3 adds real operations to the explicitly enabled **serve** mode only; the standalone **mcp-probe** remains synthetic-only. See [MCP-OPERATIONS.md](MCP-OPERATIONS.md). Older probe-only grants retain the same capability after upgrade.
