@@ -40,10 +40,10 @@ const (
 var verifierPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
 var challengePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 
-type client struct { Secret [32]byte; Method, Name, Scope string; Redirects []string }
-type pending struct { ID, Client, Redirect, State, Challenge, Scope string; Expires time.Time; Decision string }
+type client struct { Secret digest; Method, Name, Scope string; Redirects []string; Created time.Time }
+type pending struct { ID, Client, Redirect, Challenge, Scope string; State string `json:"-"`; Expires time.Time; Decision string }
 type code struct { Client, Redirect, Challenge, Request, Scope string; Expires time.Time }
-type grant struct { Client, Scope string; Expires time.Time; Revoked bool }
+type grant struct { Client, Scope, Resource string; Expires time.Time; Revoked bool }
 type token struct { Grant, Scope string; Expires time.Time }
 
 // All mutable state is locked. Secrets used for lookup are hashes only.
@@ -57,10 +57,10 @@ type Probe struct {
 	openUntil time.Time
 	closed bool
 	clients map[string]client
-	pending map[[32]byte]pending
-	codes map[[32]byte]code
+	pending map[digest]pending
+	codes map[digest]code
 	grants map[string]grant
-	access, refresh, spent map[[32]byte]token
+	access, refresh, spent map[digest]token
 	slots chan struct{}
 }
 
@@ -72,11 +72,11 @@ func New(public string, out io.Writer) (*Probe,error) {
 	base:="https://"+u.Host
 	if out==nil { out=io.Discard }
 	return &Probe{base:base,resource:base+"/mcp",logger:log.New(out,"",0),now:time.Now,
-		clients:map[string]client{},pending:map[[32]byte]pending{},codes:map[[32]byte]code{},grants:map[string]grant{},
-		access:map[[32]byte]token{},refresh:map[[32]byte]token{},spent:map[[32]byte]token{},slots:make(chan struct{},16)},nil
+		clients:map[string]client{},pending:map[digest]pending{},codes:map[digest]code{},grants:map[string]grant{},
+		access:map[digest]token{},refresh:map[digest]token{},spent:map[digest]token{},slots:make(chan struct{},16)},nil
 }
 
-func hash(s string) [32]byte { return sha256.Sum256([]byte(s)) }
+func hash(s string) digest { return sha256.Sum256([]byte(s)) }
 func random(prefix string) (string,error) { var b [32]byte; if _,err:=rand.Read(b[:]);err!=nil{return "",err};return prefix+base64.RawURLEncoding.EncodeToString(b[:]),nil }
 func earlier(a,b time.Time) time.Time { if a.Before(b){return a};return b }
 func (p *Probe) event(action,result,cid,request,gid string) {
@@ -90,8 +90,17 @@ func (p *Probe) prune() {
 	for k,v:=range p.pending {if !n.Before(v.Expires){delete(p.pending,k)}}
 	for k,v:=range p.codes {if !n.Before(v.Expires){delete(p.codes,k)}}
 	for k,v:=range p.grants {if !n.Before(v.Expires){delete(p.grants,k)}}
-	for _,m:=range []map[[32]byte]token{p.access,p.refresh,p.spent} {
+	for _,m:=range []map[digest]token{p.access,p.refresh,p.spent} {
 		for k,v:=range m {g,ok:=p.grants[v.Grant];if !ok || g.Revoked || !n.Before(v.Expires){delete(m,k)}}
+	}
+	// Reclaim abandoned registrations without evicting any active grant.
+	for id,c:=range p.clients {
+		if n.Before(c.Created.Add(24*time.Hour)){continue}
+		used:=false
+		for _,q:=range p.pending{if q.Client==id{used=true}}
+		for _,q:=range p.codes{if q.Client==id{used=true}}
+		for _,g:=range p.grants{if g.Client==id{used=true}}
+		if !used{delete(p.clients,id)}
 	}
 }
 func (p *Probe) Close(){p.mu.Lock();defer p.mu.Unlock();p.closed=true;p.openUntil=time.Time{}}
@@ -202,7 +211,7 @@ func (p *Probe) register(w http.ResponseWriter,r *http.Request) {
 	registeredScope,ok:=normalizeScope(req.Scope,allScopes)
 	if !ok{p.event("register","invalid_scope","","","");fail(w,400,"invalid_client_metadata");return}
 	id,err:=random("cli_");if err!=nil{fail(w,500,"server_error");return}
-	c:=client{Method:req.Method,Name:req.Name,Redirects:req.Redirects,Scope:registeredScope}
+	c:=client{Method:req.Method,Name:req.Name,Redirects:req.Redirects,Scope:registeredScope,Created:p.now()}
 	res:=map[string]any{"client_id":id,"client_id_issued_at":p.now().Unix(),"redirect_uris":req.Redirects,"token_endpoint_auth_method":req.Method,"grant_types":[]string{"authorization_code","refresh_token"},"response_types":[]string{"code"},"scope":registeredScope}
 	if req.Method!="none"{secret,err:=random("cs_");if err!=nil{fail(w,500,"server_error");return};c.Secret=hash(secret);res["client_secret"]=secret;res["client_secret_expires_at"]=0}
 	p.clients[id]=c;p.event("register","ok",id,"","");writeJSON(w,201,res)
@@ -292,10 +301,12 @@ func (p *Probe) tokenEndpoint(w http.ResponseWriter,r *http.Request) {
 	cid,ok:=p.clientAuth(r,v)
 	if !ok{p.event("token","invalid_client",cid,"","");fail(w,401,"invalid_client");return}
 	if r.URL.Path=="/oauth/revoke"{
-		k:=hash(v.Get("token"));for _,m:=range []map[[32]byte]token{p.access,p.refresh,p.spent}{if t,ok:=m[k];ok && p.grants[t.Grant].Client==cid{p.revoke(t.Grant);break}}
+		k:=hash(v.Get("token"));for _,m:=range []map[digest]token{p.access,p.refresh,p.spent}{if t,ok:=m[k];ok && p.grants[t.Grant].Client==cid{p.revoke(t.Grant);break}}
 		w.WriteHeader(200);return
 	}
-	if v.Get("resource")!=p.resource{p.event("token","resource_mismatch",cid,"","");fail(w,400,"invalid_target");return}
+	// Refresh is bound to exactly one resource by its grant. Omission is
+	// permitted only for refresh; an explicitly supplied value must match.
+	if (v.Get("grant_type")!="refresh_token" || v.Has("resource")) && v.Get("resource")!=p.resource{p.event("token","resource_mismatch",cid,"","");fail(w,400,"invalid_target");return}
 	switch v.Get("grant_type"){
 	case "authorization_code":
 		k:=hash(v.Get("code"));c,ok:=p.codes[k]
@@ -306,14 +317,14 @@ func (p *Probe) tokenEndpoint(w http.ResponseWriter,r *http.Request) {
 		if !ok || !scopeSubset(issuedScope,c.Scope){p.event("token","invalid_scope",cid,c.Request,"");fail(w,400,"invalid_scope");return}
 		if len(p.grants)>=maxGrants{fail(w,503,"busy");return}
 		gid,e:=random("grant_");if e!=nil{fail(w,500,"server_error");return}
-		g:=grant{Client:cid,Scope:issuedScope,Expires:p.now().Add(grantTTL)}
+		g:=grant{Client:cid,Scope:issuedScope,Resource:p.resource,Expires:p.now().Add(grantTTL)}
 		at,rt,e:=p.newTokens(gid,g,issuedScope);if e!=nil{fail(w,500,"server_error");return}
 		p.grants[gid]=g;delete(p.codes,k);p.event("token","code_exchanged",cid,c.Request,gid);p.tokenResponse(w,at,rt,g,issuedScope)
 	case "refresh_token":
 		k:=hash(v.Get("refresh_token"))
-		if old,ok:=p.spent[k];ok && p.grants[old.Grant].Client==cid{p.event("refresh","reuse_detected",cid,"",old.Grant);p.revoke(old.Grant);fail(w,400,"invalid_grant");return}
+		if old,ok:=p.spent[k];ok && p.grants[old.Grant].Client==cid && p.grants[old.Grant].Resource==p.resource{p.event("refresh","reuse_detected",cid,"",old.Grant);p.revoke(old.Grant);fail(w,400,"invalid_grant");return}
 		t,ok:=p.refresh[k];g,valid:=p.grants[t.Grant]
-		if !ok || !valid || g.Revoked || g.Client!=cid{p.event("refresh","invalid_grant",cid,"","");fail(w,400,"invalid_grant");return}
+		if !ok || !valid || g.Revoked || g.Client!=cid || g.Resource!=p.resource{p.event("refresh","invalid_grant",cid,"","");fail(w,400,"invalid_grant");return}
 		issuedScope,ok:=normalizeScope(v.Get("scope"),t.Scope)
 		if !ok || !scopeSubset(issuedScope,t.Scope) || !scopeSubset(issuedScope,g.Scope){p.event("refresh","invalid_scope",cid,"",t.Grant);fail(w,400,"invalid_scope");return}
 		if len(p.spent)>=maxSpent{p.event("refresh","rotation_limit",cid,"",t.Grant);p.revoke(t.Grant);fail(w,400,"invalid_grant");return}

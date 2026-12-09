@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"pcagent/internal/auth"
+	"pcagent/internal/mcpprobe"
 	"pcagent/internal/proto"
 	"pcagent/internal/store"
 )
@@ -48,12 +49,14 @@ type Config struct {
 	InstallDir     string        // protected directory; empty disables protection
 	DefaultTimeout time.Duration // default exec timeout
 	MaxConcurrent  int           // max concurrent exec jobs
+	MCPPublicURL string // empty disables all MCP/OAuth routes
 }
 
 // Server is the pcagent server.
 type Server struct {
 	cfg      Config
 	store    *store.Store
+	mcp *mcpprobe.Persistent
 	start    time.Time
 	sem      chan struct{}
 	cancels  sync.Map // jobID -> context.CancelFunc (running exec jobs)
@@ -81,6 +84,11 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	var mcp *mcpprobe.Persistent
+	if cfg.MCPPublicURL != "" {
+		mcp, err = mcpprobe.NewPersistent(cfg.MCPPublicURL, st.Dir())
+		if err != nil { return nil, fmt.Errorf("MCP store: %w", err) }
+	}
 	n, err := st.MarkRunningJobsUnknown()
 	if err != nil {
 		return nil, err
@@ -94,6 +102,7 @@ func New(cfg Config) (*Server, error) {
 		cancelJobs: cancelJobs,
 		cfg:   cfg,
 		store: st,
+		mcp: mcp,
 		start: time.Now(),
 		sem:   make(chan struct{}, cfg.MaxConcurrent),
 	}, nil
@@ -104,6 +113,7 @@ func (s *Server) BeginShutdown() {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 	s.stopping = true
+	if s.mcp != nil { s.mcp.Close() }
 	s.cancelJobs()
 }
 
@@ -134,6 +144,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/exec", s.wrap(s.handleExec))
 	mux.HandleFunc("/v1/jobs", s.wrap(s.handleJobsList))
 	mux.HandleFunc("/v1/jobs/", s.wrap(s.handleJobsSub))
+	if s.mcp != nil {
+		for _, path := range []string{"/mcp", "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server", "/oauth/register", "/oauth/authorize", "/oauth/token", "/oauth/revoke", "/oauth/wait/"} { mux.Handle(path, s.mcp) }
+	}
 	return mux
 }
 

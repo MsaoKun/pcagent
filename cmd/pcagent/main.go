@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"pcagent/internal/auth"
+	"pcagent/internal/mcpprobe"
 	"pcagent/internal/proto"
 	"pcagent/internal/server"
 	"pcagent/internal/store"
@@ -101,6 +102,7 @@ func serveWithContext(ctx context.Context, args []string) error {
 	installDir := fs.String("install-dir", defaultInstallDir(), "protected directory (file ops under it are rejected)")
 	timeout := fs.Int("timeout", 300, "default exec timeout (seconds)")
 	maxJobs := fs.Int("max-jobs", 4, "max concurrent exec jobs")
+	mcpURL := fs.String("mcp-public-url", "", "opt in to read-only MCP/OAuth at exact HTTPS origin; default disabled")
 	if runtime.GOOS != "windows" {
 		// Sensible defaults for local Linux testing.
 		fs.Lookup("data-dir").DefValue = "./pcagent-data"
@@ -110,11 +112,18 @@ func serveWithContext(ctx context.Context, args []string) error {
 		return err
 	}
 
+	if *mcpURL != "" {
+		host, _, err := net.SplitHostPort(*listen)
+		if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
+			return fmt.Errorf("MCP requires a loopback listener")
+		}
+	}
 	srv, err := server.New(server.Config{
 		DataDir:        *dataDir,
 		InstallDir:     *installDir,
 		DefaultTimeout: time.Duration(*timeout) * time.Second,
 		MaxConcurrent:  *maxJobs,
+		MCPPublicURL: *mcpURL,
 	})
 	if err != nil {
 		return err
@@ -152,7 +161,7 @@ func serveWithContext(ctx context.Context, args []string) error {
 
 func runAdmin(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: pcagent admin <init|add-key|link-key|list|revoke|enable|remove> ...")
+		return fmt.Errorf("usage: pcagent admin <init|add-key|link-key|list|revoke|enable|remove|mcp> ...")
 	}
 	// Pre-scan: allow global flags before the subcommand. Go's flag package
 	// stops at the first non-flag argument, so a leading "--data-dir DIR"
@@ -175,7 +184,7 @@ func runAdmin(args []string) error {
 		}
 	}
 	if i >= len(args) {
-		return fmt.Errorf("usage: pcagent admin [--data-dir DIR] <init|add-key|link-key|list|revoke|enable|remove> ...")
+		return fmt.Errorf("usage: pcagent admin [--data-dir DIR] <init|add-key|link-key|list|revoke|enable|remove|mcp> ...")
 	}
 	sub := args[i]
 	rest := append(append([]string{}, leading...), args[i+1:]...)
@@ -187,6 +196,15 @@ func runAdmin(args []string) error {
 	}
 
 	switch sub {
+	case "mcp":
+		fs := newFS()
+		public := fs.String("public-url", "", "exact configured MCP HTTPS origin")
+		if err := fs.Parse(rest); err != nil { return err }
+		result, err := mcpprobe.AdminPersistent(*public, fs.Lookup("data-dir").Value.String(), fs.Args())
+		if err != nil { return err }
+		fmt.Println(result)
+		return nil
+
 	case "init":
 		fs := newFS()
 		if err := fs.Parse(rest); err != nil {
