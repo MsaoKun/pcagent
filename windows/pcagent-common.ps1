@@ -557,6 +557,7 @@ function Start-PcagentServer {
     $state = Get-PcagentRuntimeState
     $funnel = Get-TailscaleFunnelState
     if ($funnel -in @('unknown','occupied') -or ($KeepFunnelOff -and $funnel -ne 'off')) { return [pscustomobject]@{ Ok = $false; Message = 'Funnel 443 の状態が不明、または期待した状態ではありません' } }
+    $wasRunning = $state.Running
     if (-not $state.Running) {
         if (-not $state.Stopped) { return [pscustomobject]@{ Ok = $false; Message = '既存プロセス・ポートの状態を確認してください' } }
         if (-not (Test-Path -LiteralPath $pcagent)) { return [pscustomobject]@{ Ok = $false; Message = 'pcagent.exe が見つかりません' } }
@@ -574,6 +575,10 @@ function Start-PcagentServer {
     if ($cfg['MCP_ENABLED'] -eq 'true') {
         $view = Get-PcagentMcpView -Config $cfg -Runtime $state -Origin (Get-PcagentMcpOrigin)
         if ($view.State -ne 'on') { return [pscustomobject]@{ Ok=$false; Message='MCP の起動・公開 URL が確認できません。Funnel の公開設定は変更しません' } }
+    } elseif ($wasRunning -and $funnel -eq 'off' -and -not $KeepFunnelOff) {
+        # Never publish an existing MCP-enabled server as disabled.
+        $view = Get-PcagentMcpView -Config $cfg -Runtime $state -Origin ''
+        if ($view.State -ne 'off') { return [pscustomobject]@{ Ok=$false; Message='MCP 無効設定と稼働状態が一致しません。サーバーを停止してから起動してください' } }
     }
     if ($KeepFunnelOff) { return [pscustomobject]@{ Ok = ((Get-TailscaleFunnelState) -eq 'off'); Message = 'ローカル起動・Funnel オフを確認' } }
     if ($funnel -ne 'on') {
@@ -743,11 +748,13 @@ function Get-PcagentConnections {
             try { $obj = ConvertFrom-Json -InputObject $line -ErrorAction Stop } catch { continue }
             if ($obj -isnot [pscustomobject]) { continue }
 
-            # server.wrap emits an empty result only after authentication.
-            # Reject records and asynchronous EXEC audit entries are not
-            # evidence of a newly authenticated client request.
-            if (-not $obj.PSObject.Properties['result'] -or $obj.result -cne '' -or
-                -not $obj.key_id -or $obj.method -notin @('GET','POST')) { continue }
+            # REST authentication and real MCP operation admission only.
+            # Exclude discovery, enrollment, rejects and async completion.
+            $restAccepted = $obj.PSObject.Properties['result'] -and $obj.result -ceq '' -and
+                $obj.key_id -and $obj.method -in @('GET','POST')
+            $mcpAccepted = $obj.method -ceq 'MCP' -and $obj.result -ceq 'accepted' -and
+                $obj.grant_id -and $obj.client_id -and $obj.path -in @('pc_status','pc_ls','pc_read','pc_write','pc_delete','pc_exec','pc_jobs','pc_job','pc_cancel')
+            if (-not ($restAccepted -or $mcpAccepted)) { continue }
 
             $stamp = [DateTimeOffset]::MinValue
             if (-not [DateTimeOffset]::TryParse([string]$obj.time,

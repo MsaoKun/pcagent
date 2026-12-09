@@ -230,3 +230,12 @@ func TestPersistentLockReleasedAfterForcedExit(t *testing.T){
 	h.start()
 	h.call(at,200)
 }
+
+func TestPersistentShortContentionRecovers(t *testing.T){
+	h:=newPersistentHarness(t);_,_,at,_,_:=h.issue()
+	unlock,e:=lockFile(filepath.Join(h.dir,"oauth.json.lock"));if e!=nil{t.Fatal(e)}
+	done:=make(chan struct{})
+	go func(){time.Sleep(100*time.Millisecond);unlock();close(done)}()
+	h.call(at,200)
+	<-done
+}

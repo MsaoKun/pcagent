@@ -113,9 +113,15 @@ func persistent(public,dir string) (*Persistent,error) {
 	return s,nil
 }
 func (s *Persistent) lock() (func(),error) {
-	unlock,err:=lockFile(s.path+".lock")
-	if err!=nil{return nil,errors.New("OAuth store busy or lock unavailable")}
-	return unlock,nil
+	// Briefly wait for local GUI polling and browser requests to serialize.
+	// Fail closed on persistent contention; never steal or remove a lock.
+	deadline:=time.Now().Add(500*time.Millisecond)
+	for {
+		unlock,err:=lockFile(s.path+".lock")
+		if err==nil{return unlock,nil}
+		if !time.Now().Before(deadline){return nil,errors.New("OAuth store busy or lock unavailable")}
+		time.Sleep(25*time.Millisecond)
+	}
 }
 func (s *Persistent) load(allowCreate bool) (diskState,error) {
 	var state diskState

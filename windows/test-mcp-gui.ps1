@@ -105,6 +105,19 @@ try {
     $script:Stopped = $true
     [void](Set-PcagentMcpEnabled -Enabled $false)
     Assert-Equal (Get-PcagentConfig)['MCP_ENABLED'] 'false' 'disabled saved'
+    $script:Stopped = $false
+    $script:Running = $true
+    $script:View = 'on'
+    $script:Calls = @()
+    $r = Start-PcagentServer
+    Assert-Equal $r.Ok $false 'disabled setting cannot publish existing enabled runtime'
+    Assert-Equal $script:Calls.Count 0 'no publication on runtime mismatch'
+    $script:View = 'off'
+    $r = Start-PcagentServer
+    Assert-Equal $r.Ok $true 'disabled existing runtime can be published'
+    $script:Funnel = 'off'
+    $script:Stopped = $true
+    $script:Running = $false
     $script:Calls = @()
     $id = 'req_' + ('a' * 43)
     $gid = 'grant_' + ('b' * 43)
