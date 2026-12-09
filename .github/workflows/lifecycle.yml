@@ -141,3 +141,25 @@ jobs:
           cd dist
           sha256sum -c pcagent.zip.sha256
           gh release create v0.1.1 pcagent.zip pcagent.zip.sha256 --repo "$GH_REPO" --target "$GITHUB_SHA" --title "pcagent v0.1.1" --notes "Windows GUI lifecycle and Job Object fixes (#2), isolated key rotation (#3), recent connection display (#4), and independent PowerShell stop process (#5). Windows amd64 executables and scripts built from main at $GITHUB_SHA. No Windows service installation required. Existing installations should preserve their settings, data and keys."
+
+  publish-v0-2-0:
+    needs: [package-windows]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release v0.2.0]')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pcagent-windows-release
+          path: dist
+      - name: Publish exact tested main package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c pcagent.zip.sha256
+          gh release create v0.2.0 pcagent.zip pcagent.zip.sha256 --repo "$GH_REPO" --target "$GITHUB_SHA" --title "pcagent v0.2.0" --notes "Optional OAuth/MCP support (#14–#17), persistent hashed grants, shared existing operations/jobs, compact GUI and OS-managed lock release. MCP defaults OFF; existing pcctl protocol and Funnel management are retained. Windows amd64 package built and tested from main at $GITHUB_SHA. Preserve existing pcagent-settings.txt, data, keys, vm-keys and Drive keys on upgrade. This release is not a deployment. Real-device GUI, NTFS ACL, live Gemini operations and refresh acceptance remain operator tasks. MIT notices included."

@@ -4,7 +4,8 @@
 Gemini Task の VM のように、テイルネットに入っていない場所からでも、Tailscale Funnel 経由で
 自宅 PC のファイル操作・コマンド実行ができる。
 
-認証は Bearer トークン＋ Ed25519 リクエスト署名。ファイル操作・コマンド実行はすべて非同期ジョブ。
+既存 pcctl の認証は Bearer トークン＋ Ed25519 リクエスト署名。コマンド実行は非同期ジョブです。
+v0.2.0 から任意の OAuth/MCP 接続にも対応します（既定 OFF）。
 設計の詳細は [docs/pcagent-spec-v1.md](docs/pcagent-spec-v1.md)。
 
 ## 必要なもの
@@ -36,6 +37,24 @@ pcctl exec --cwd C:\\Users\\you -- dir
 
 `key_id` は省略可（鍵ファイルから自動で導出する）。GUI の詳しい使い方は zip 内の `README.txt` を参照。
 
+## MCP（v0.2.0・任意）
+
+Windows GUI の「MCP 管理」で、サーバー停止中に有効化を保存し、通常どおり起動します。
+既存 Funnel 443 と同じ公開 URL の `/mcp` を使用します。新規認可の受付は5分間で、
+元の端末ブラウザの Request ID と権限を確認して承認します。
+Grant ごとの失効は同じ管理画面から行えます。無効化は次回起動から適用し、保存済み Grant は別途失効できます。
+
+OAuth と既存 pcctl の資格情報は別管理です。MCP は信頼した相手へのリモート管理権限であり、サンドボックスではありません。
+本番公開前に data ディレクトリの NTFS ACL を確認してください。
+PR 1 の Gemini 通常チャット接続試験は成功済みですが、実操作・本番443・実 Gemini の Refresh・対話型 Task は最終実機受入が必要です。
+スケジュールタスクの作成画面ではカスタムアプリを添付できなかったという実測があります。
+
+既存環境を更新する場合は、停止してから実行ファイルとスクリプトを更新し、既存の
+`pcagent-settings.txt`、data、keys、vm-keys、Drive 側の鍵フォルダを上書き・削除しないでください。
+配布 ZIP の設定は新規インストール用です。
+
+詳しくは [GUI](docs/MCP-GUI.md)、[操作](docs/MCP-OPERATIONS.md)、[最終監査](docs/MCP-RELEASE-AUDIT.md)。
+
 ## ビルド
 
 ```sh
@@ -49,7 +68,7 @@ GOOS=linux GOARCH=amd64 go build -o pcctl ./cmd/pcctl
 go test ./...   # 全テスト
 ```
 
-配布 zip は `pcagent.exe` / `pcctl.exe` と `windows/` のファイル一式＋ `LICENSE` で構成される
+配布 zip は `pcagent.exe` / `pcctl.exe` と `windows/` のファイル一式＋ `LICENSE` と `THIRD_PARTY_NOTICES.md` で構成される
 （CI の package-windows ジョブが同じ構成で作成・検証している）。
 
 ## 手動セットアップ（CLI、GUI を使わない場合）
