@@ -88,6 +88,8 @@ type Persistent struct {
 	slots chan struct{}
 	closed atomic.Bool
 	serverLock string
+	// Optional write hook is private; tests inject a failed commit before an HTTP response.
+	writeState func([]byte) error
 	// Browser state is deliberately absent from oauth.json. Only the
 	// running server can finish a pending consent; restart clears it.
 	browserState map[digest]string
@@ -100,7 +102,9 @@ func persistent(public,dir string) (*Persistent,error) {
 	if (runtime.GOOS=="windows" && !strings.EqualFold(abs,resolved)) || (runtime.GOOS!="windows" && abs!=resolved){return nil,errors.New("OAuth data directory must not be a symlink")}
 	info,err:=os.Stat(abs);if err!=nil{return nil,err}
 	if !info.IsDir() || (runtime.GOOS!="windows" && info.Mode().Perm()&0077!=0){return nil,errors.New("OAuth data directory must be private")}
-	return &Persistent{p:p,path:filepath.Join(abs,"oauth.json"),slots:make(chan struct{},16),browserState:map[digest]string{}},nil
+	s:=&Persistent{p:p,path:filepath.Join(abs,"oauth.json"),slots:make(chan struct{},16),browserState:map[digest]string{}}
+	s.writeState=s.save
+	return s,nil
 }
 func (s *Persistent) lock() (func(),error) {
 	path:=s.path+".lock"
@@ -167,7 +171,7 @@ func (s *Persistent) transact(allowCreate,server bool,fn func()) error {
 	next:=s.p.snapshot()
 	if err=next.validate(s.p.resource);err!=nil{return err}
 	after,err:=json.Marshal(next);if err!=nil{return err}
-	if allowCreate || !bytes.Equal(before,after){if err=s.save(after);err!=nil{return err}}
+	if allowCreate || !bytes.Equal(before,after){if err=s.writeState(after);err!=nil{return err}}
 	if server{
 		s.browserState=map[digest]string{}
 		for k,q:=range s.p.pending{s.browserState[k]=q.State}

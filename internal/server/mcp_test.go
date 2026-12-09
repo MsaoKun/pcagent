@@ -18,7 +18,8 @@ func TestMCPDisabledByDefault(t *testing.T){
 	if _,err=os.Stat(filepath.Join(dir,"oauth.json"));!os.IsNotExist(err){t.Fatal("disabled MCP created store")}
 }
 func TestMCPOptInRoutesAndAuthIsolation(t *testing.T){
-	dir:=t.TempDir()
+	dir:=filepath.Join(t.TempDir(),"private")
+	if err:=os.Mkdir(dir,0700);err!=nil{t.Fatal(err)}
 	s,err:=New(Config{DataDir:dir,MCPPublicURL:"https://example.invalid"});if err!=nil{t.Fatal(err)}
 	defer s.BeginShutdown()
 	handler:=s.Handler()

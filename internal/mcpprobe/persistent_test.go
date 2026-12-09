@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
-	"net/http"
+	"errors"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -18,7 +18,9 @@ import (
 type persistentHarness struct { t *testing.T; dir string; s *Persistent }
 func newPersistentHarness(t *testing.T) *persistentHarness {
 	t.Helper()
-	h:=&persistentHarness{t:t,dir:t.TempDir()}
+	dir:=filepath.Join(t.TempDir(),"private")
+	if e:=os.Mkdir(dir,0700);e!=nil{t.Fatal(e)}
+	h:=&persistentHarness{t:t,dir:dir}
 	h.start()
 	t.Cleanup(func(){h.s.Close()})
 	return h
@@ -187,18 +189,12 @@ func TestPersistentExpiredAccess(t *testing.T){
 // A failed state write must not release freshly issued client secrets.
 func TestPersistentCommitBeforeResponse(t *testing.T){
 	h:=newPersistentHarness(t);h.admin("open")
-	// Force save to fail after handler dispatch, while leaving the pre-existing
-	// state intact. A path inside a now non-existent parent cannot be saved.
-	// Exercise the transaction directly with a deliberately oversized state
-	// produced after a successful DCR response; validation rejects it.
-	b:=&bufferedResponse{header:make(http.Header)}
-	err:=h.s.transact(false,true,func(){
-		r:=httptest.NewRequest("POST","/oauth/register",strings.NewReader(`{"redirect_uris":["`+redirect+`"]}`));r.Header.Set("Content-Type","application/json")
-		h.s.p.ServeHTTP(b,r)
-		for id,c:=range h.s.p.clients{c.Name=strings.Repeat("x",121);h.s.p.clients[id]=c;break}
-	})
-	if err==nil || b.status!=201{t.Fatal("expected successful buffered DCR followed by failed commit")}
-	var state diskState
-	if e:=json.Unmarshal(h.raw(),&state);e!=nil{t.Fatal(e)}
-	if len(state.Clients)!=0{t.Fatal("failed transaction persisted credentials")}
+	before:=h.raw()
+	h.s.writeState=func([]byte)error{return errors.New("injected write failure")}
+	w:=h.request("POST","/oauth/register",`{"redirect_uris":["`+redirect+`"]}`,"application/json","",503)
+	if strings.Contains(w.Body.String(),"client_secret") || strings.Contains(w.Body.String(),"client_id"){t.Fatal("uncommitted credentials returned")}
+	if !bytes.Equal(before,h.raw()){t.Fatal("failed transaction persisted credentials")}
+	h.s.writeState=h.s.save
+	cid,_:=h.register()
+	if cid==""{t.Fatal("store did not recover after transient failure")}
 }
