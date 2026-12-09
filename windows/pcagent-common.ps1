@@ -506,7 +506,22 @@ function Invoke-PcagentMcpAdmin {
     if ($Action -eq 'list') {
         $json = $r.Output.Trim()
         if (-not $json.StartsWith('[') -or -not $json.EndsWith(']')) { throw 'MCP 一覧の応答が不正です' }
-        return @(ConvertFrom-Json -InputObject $json -ErrorAction Stop)
+        # Windows PowerShell 5.1 emits a top-level JSON array as one
+        # pipeline object, even when it is empty. Parse it as an object
+        # property and enumerate its rows explicitly, consistently in 5.1
+        # and newer PowerShell. Validate all rows before emitting any.
+        $parsed = ConvertFrom-Json -InputObject ('{"rows":' + $json + '}') -ErrorAction Stop
+        if (@($parsed.PSObject.Properties).Count -ne 1 -or $parsed.rows -isnot [array]) { throw 'MCP 一覧の応答が不正です' }
+        foreach ($row in $parsed.rows) {
+            if ($null -eq $row -or $row -isnot [System.Management.Automation.PSCustomObject] -or $row -is [array]) { throw 'MCP 一覧の行が不正です' }
+            $requestId = $row.request_id
+            $grantId = $row.grant_id
+            if ($requestId -is [string] -and $requestId -cmatch '^req_[A-Za-z0-9_-]{43}$' -and -not $row.PSObject.Properties['grant_id']) { continue }
+            if ($grantId -is [string] -and $grantId -cmatch '^grant_[A-Za-z0-9_-]{43}$' -and -not $row.PSObject.Properties['request_id']) { continue }
+            throw 'MCP 一覧の ID が不正です'
+        }
+        foreach ($row in $parsed.rows) { $row }
+        return
     }
     return $r.Output.Trim()
 }

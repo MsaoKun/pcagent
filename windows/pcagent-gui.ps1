@@ -763,7 +763,12 @@ function Refresh-McpDialog {
         if ($view -and $view.Origin -and $view.Origin -cne $d.Origin) { throw '公開 URL が変わりました。管理画面を開き直してください' }
         $rows = @()
         $exists = Test-Path -LiteralPath (Join-Path $d.DataDir 'oauth.json') -PathType Leaf
-        if ($exists) {
+        # A healthy running MCP endpoint may have an empty/unobservable local
+        # store. Trust a successful local admin list, not file existence alone.
+        # Never treat a failed list as an empty successful result.
+        $ready = $view -and $view.State -eq 'on' -and $d.Origin -and $view.Origin -ceq $d.Origin
+        $canList = $exists -or $ready
+        if ($canList) {
             if (-not $d.Origin) { throw '公開 URL を確認できません。Tailscale を確認してください' }
             $rows = @(Invoke-PcagentMcpAdmin -Action list -Config $cfg -Origin $d.Origin)
         }
@@ -793,8 +798,8 @@ function Refresh-McpDialog {
                 if ($id -ceq $selectedId) { $item.Selected = $true }
             }
         } finally { $d.List.EndUpdate() }
-        $d.ListValid = $exists
-        if (-not $exists) { $d.Status.Text = '連携ストアは未作成です。MCP を有効にしてサーバーを起動してください。' }
+        $d.ListValid = $canList
+        if (-not $canList) { $d.Status.Text = '連携ストアは未作成です。MCP を有効にしてサーバーを起動してください。' }
         elseif ($d.Status.Text -like '確認失敗:*' -or $d.Status.Text -like '連携ストアは未作成*') { $d.Status.Text = '一覧を更新しました。' }
     } catch {
         $d.ListValid = $false
