@@ -86,10 +86,15 @@ $btnCopy.Size = New-Object System.Drawing.Size(220, 28)
 $btnCopy.Add_Click({
     try {
         $linkStatus = Get-PcagentLinkStatus
-        if ($linkStatus.State -ne 'matched') { Set-Status 'Drive の鍵と登録の一致を確認してください（リンク・コピー未完了）'; return }
+        if ($linkStatus.State -ne 'matched') {
+            Set-Status "コピーできませんでした: $($linkStatus.Message)"
+            [void][System.Windows.Forms.MessageBox]::Show("$($linkStatus.Message)`r`n状態が一致していないためコピーできません。設定の「保存・リンク」を確認してください。", 'pcagent', 'OK', 'Warning')
+            return
+        }
         $text = Get-HandoffText
         [System.Windows.Forms.Clipboard]::SetText($text)
         Set-Status 'AI に渡す案内をコピーしました（鍵ファイル本体は vm-keys から Drive へ）'
+        Show-Toast 'コピーしました'
     } catch {
         Set-Status "コピーに失敗しました: $($_.Exception.Message)"
         [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'pcagent', 'OK', 'Error')
@@ -351,6 +356,41 @@ function Set-Status {
 function Add-StatusLine {
     param([string]$Text)
     $messages.AppendText("$Text`r`n")
+}
+$script:ToastForm = $null
+$script:ToastTimer = $null
+function Show-Toast {
+    param([string]$Text)
+    try {
+        if ($script:ToastTimer) { $script:ToastTimer.Stop(); $script:ToastTimer.Dispose(); $script:ToastTimer = $null }
+        if ($script:ToastForm) { $script:ToastForm.Close(); $script:ToastForm.Dispose(); $script:ToastForm = $null }
+        $toast = New-Object System.Windows.Forms.Form
+        $toast.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+        $toast.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+        $toast.ShowInTaskbar = $false
+        $toast.TopMost = $true
+        $toast.BackColor = [System.Drawing.Color]::FromArgb(48, 48, 48)
+        $toast.Size = New-Object System.Drawing.Size(240, 46)
+        $area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+        $toast.Location = New-Object System.Drawing.Point(($area.Right - $toast.Width - 16), ($area.Bottom - $toast.Height - 16))
+        $label = New-Object System.Windows.Forms.Label
+        $label.Text = $Text
+        $label.ForeColor = [System.Drawing.Color]::White
+        $label.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+        $label.Dock = [System.Windows.Forms.DockStyle]::Fill
+        $toast.Controls.Add($label)
+        $script:ToastForm = $toast
+        $timer = New-Object System.Windows.Forms.Timer
+        $timer.Interval = 1800
+        $script:ToastTimer = $timer
+        $timer.Add_Tick({
+            if ($script:ToastTimer) { $script:ToastTimer.Stop(); $script:ToastTimer.Dispose(); $script:ToastTimer = $null }
+            if ($script:ToastForm) { $script:ToastForm.Close(); $script:ToastForm.Dispose(); $script:ToastForm = $null }
+        })
+        $toast.Add_Shown({ if ($script:ToastTimer) { $script:ToastTimer.Start() } })
+        $toast.Show()
+        [void]$form.Activate()
+    } catch { }
 }
 
 # 接続情報・鍵・パスのラベル更新

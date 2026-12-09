@@ -1110,7 +1110,8 @@ function Get-PcagentLinkStatus {
     if (-not $probe.Ok) { return [pscustomobject]@{ State='warning'; Message=$probe.Message } }
     $old = Read-KeyInfo
     if ($probe.State -eq 'registered' -and $probe.KeyId -ceq $old['CREDENTIAL_ID'] -and
-        $probe.Expires -eq $old['EXPIRES'] -and $old['LINK_FOLDER'] -eq $cfg['KEY_FOLDER']) {
+        $probe.Expires -eq $old['EXPIRES'] -and
+        (Resolve-ScriptPath $old['LINK_FOLDER']) -eq (Resolve-ScriptPath $cfg['KEY_FOLDER'])) {
         return [pscustomobject]@{ State='matched'; Message='鍵フォルダ・登録一致' }
     }
     if ($probe.State -eq 'legacy') {
@@ -1136,7 +1137,7 @@ function Invoke-PcagentFolderRelink {
             return [pscustomobject]@{ Ok=$false; Message='未登録の旧形式の鍵は自動取り込みできません。同期完了を確認し、明示的に保存・リンクしてください' }
         }
         $old = Read-KeyInfo
-        if ($cfg['KEY_FOLDER'] -eq $next['KEY_FOLDER'] -and $probe.State -eq 'registered' -and
+        if ((Resolve-ScriptPath $cfg['KEY_FOLDER']) -eq $next['KEY_FOLDER'] -and $probe.State -eq 'registered' -and
             $probe.KeyId -ceq $old['CREDENTIAL_ID'] -and $probe.Expires -eq $old['EXPIRES'] -and
             (-not $old['LINK_FOLDER'] -or $old['LINK_FOLDER'] -eq $next['KEY_FOLDER'])) {
             # Adopt metadata for a legacy existing link without restarting.
