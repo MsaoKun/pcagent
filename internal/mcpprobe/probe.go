@@ -138,9 +138,11 @@ func (p *Probe) ServeHTTP(w http.ResponseWriter,r *http.Request) {
 	w.Header().Set("X-Content-Type-Options","nosniff")
 	w.Header().Set("X-Frame-Options","DENY")
 	w.Header().Set("Content-Security-Policy","default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+	// Set CORS headers before dispatch, including for OAuth and MCP errors.
+	// Origin is not authentication: all actual requests still need their
+	// normal enrollment, client, consent, PKCE or bearer checks.
+	if !p.browserRequest(w,r){return}
 	select {case p.slots<-struct{}{}:defer func(){<-p.slots}();default:fail(w,503,"busy");return}
-	// A present Origin must be the configured HTTPS origin. No CORS or public admin.
-	if origins:=r.Header.Values("Origin");len(origins)>0 && (len(origins)!=1 || origins[0]!=p.base){fail(w,403,"invalid_origin");return}
 	if len(r.URL.RawQuery)>8192{fail(w,400,"invalid_request");return}
 	r.Body=http.MaxBytesReader(w,r.Body,32<<10)
 	p.mu.Lock();defer p.mu.Unlock()

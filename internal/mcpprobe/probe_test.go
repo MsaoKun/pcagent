@@ -16,6 +16,7 @@ const origin = "https://example.invalid:8443"
 const redirect = "https://oauth-redirect.googleusercontent.com/r/test"
 
 type harness struct {
+	browserOrigin string
 	t *testing.T
 	p *Probe
 	logs *bytes.Buffer
@@ -27,14 +28,16 @@ func newHarness(t *testing.T) harness {
 	if e!=nil{t.Fatal(e)}
 	n:=time.Date(2026,12,10,0,0,0,0,time.UTC)
 	p.now=func()time.Time{return n}
-	return harness{t,p,b}
+	return harness{t:t,p:p,logs:b}
 }
 func (h harness) req(method,path,body,kind,bearer string,status int)*httptest.ResponseRecorder{
 	h.t.Helper()
 	r:=httptest.NewRequest(method,path,strings.NewReader(body))
 	if kind!=""{r.Header.Set("Content-Type",kind)}
 	if bearer!=""{r.Header.Set("Authorization","Bearer "+bearer)}
+	if h.browserOrigin!=""{r.Header.Set("Origin",h.browserOrigin)}
 	w:=httptest.NewRecorder();h.p.ServeHTTP(w,r)
+	if h.browserOrigin!="" && corsEndpoint(path) && w.Header().Get("Access-Control-Allow-Origin")!=h.browserOrigin{h.t.Fatal("missing CORS response header")}
 	if w.Code!=status{h.t.Fatalf("%s %s: got %d, want %d",method,strings.Split(path,"?")[0],w.Code,status)}
 	return w
 }
@@ -68,7 +71,12 @@ func (h harness) call(token,method,params string,status int)*httptest.ResponseRe
 }
 
 func TestOAuthFlowAndRevocation(t *testing.T){
-	h:=newHarness(t)
+	for _,tc:=range []struct{name,origin string}{{"server_to_server",""},{"gemini_browser",geminiOrigin}}{
+		t.Run(tc.name,func(t *testing.T){testOAuthFlowAndRevocation(t,tc.origin)})
+	}
+}
+func testOAuthFlowAndRevocation(t *testing.T,browserOrigin string){
+	h:=newHarness(t);h.browserOrigin=browserOrigin
 	w:=h.call("","tools/list","{}",401)
 	if !strings.Contains(w.Header().Get("WWW-Authenticate"),origin+"/.well-known/oauth-protected-resource/mcp"){t.Fatal("metadata challenge")}
 	for _,path:=range []string{"/.well-known/oauth-protected-resource","/.well-known/oauth-protected-resource/mcp"}{
@@ -141,5 +149,69 @@ func TestParallelRegistrationAndOrigin(t *testing.T){
 	for i:=0;i<8;i++{wg.Add(1);go func(){defer wg.Done();r:=httptest.NewRequest("POST","/oauth/register",strings.NewReader(`{"redirect_uris":["`+redirect+`"]}`));r.Header.Set("Content-Type","application/json");w:=httptest.NewRecorder();h.p.ServeHTTP(w,r);if w.Code!=201{t.Errorf("parallel registration: %d",w.Code)}}()}
 	wg.Wait()
 	if len(h.p.clients)!=8{t.Fatal("client registrations lost")}
-	r:=httptest.NewRequest("GET","/.well-known/oauth-authorization-server",nil);r.Header.Set("Origin","https://other.invalid");w:=httptest.NewRecorder();h.p.ServeHTTP(w,r);if w.Code!=403{t.Fatal("foreign origin accepted")}
+	r:=httptest.NewRequest("GET","/.well-known/oauth-authorization-server",nil);r.Header.Set("Origin","https://other.invalid");w:=httptest.NewRecorder();h.p.ServeHTTP(w,r);if w.Code!=200 || w.Header().Get("Access-Control-Allow-Origin")!=""{t.Fatal("public metadata must be reachable without granting arbitrary CORS")}
+}
+
+func corsEndpoint(path string) bool {
+	name,_,_:=corsRoute(strings.Split(path,"?")[0])
+	return name!=""
+}
+
+func TestBrowserPreflight(t *testing.T) {
+	h:=newHarness(t)
+	// Closed enrollment must still allow browser preflight. Actual DCR stays closed.
+	for _,tc:=range []struct{path,method,headers string}{
+		{"/.well-known/oauth-protected-resource","GET",""},
+		{"/.well-known/oauth-protected-resource/mcp","GET","accept"},
+		{"/.well-known/oauth-authorization-server","GET",""},
+		{"/oauth/register","POST","content-type"},
+		{"/oauth/authorize","GET",""},
+		{"/oauth/token","POST","authorization, content-type"},
+		{"/oauth/revoke","POST","content-type, authorization"},
+		{"/mcp","POST","authorization, content-type, mcp-protocol-version"},
+		{"/mcp","GET","authorization, last-event-id"},
+	}{
+		r:=httptest.NewRequest("OPTIONS",tc.path,nil)
+		r.Header.Set("Origin",geminiOrigin)
+		r.Header.Set("Access-Control-Request-Method",tc.method)
+		if tc.headers!=""{r.Header.Set("Access-Control-Request-Headers",tc.headers)}
+		w:=httptest.NewRecorder();h.p.ServeHTTP(w,r)
+		if w.Code!=204 || w.Body.Len()!=0 || w.Header().Get("Access-Control-Allow-Origin")!=geminiOrigin{t.Fatalf("preflight failed: %s (%d)",tc.path,w.Code)}
+		if !headerInList(tc.method,w.Header().Get("Access-Control-Allow-Methods")){t.Fatal("method missing")}
+		if tc.headers!=""{for _,v:=range strings.Split(tc.headers,","){if !headerInList(strings.TrimSpace(v),w.Header().Get("Access-Control-Allow-Headers")){t.Fatal("header missing")}}}
+		if w.Header().Get("Access-Control-Allow-Credentials")!=""{t.Fatal("credentialed CORS enabled")}
+		vary:=strings.Join(w.Header().Values("Vary"),",")
+		for _,name:=range []string{"Origin","Access-Control-Request-Method","Access-Control-Request-Headers"}{if !headerInList(name,vary){t.Fatal("Vary missing")}}
+	}
+	if len(h.p.clients)!=0 || len(h.p.pending)!=0 || len(h.p.codes)!=0 || len(h.p.grants)!=0{t.Fatal("preflight changed OAuth state")}
+	h.browserOrigin=geminiOrigin
+	body:=`{"redirect_uris":["`+redirect+`"]}`
+	h.req("POST","/oauth/register",body,"application/json","",429)
+	w:=h.call("","tools/list","{}",401)
+	if !headerInList("WWW-Authenticate",w.Header().Get("Access-Control-Expose-Headers")){t.Fatal("OAuth challenge not exposed to browser")}
+	h.p.Command([]string{"open"})
+	h.req("POST","/oauth/register",body,"application/json","",201)
+	for _,bad:=range []struct{origin,path,method,headers string;status int}{
+		{"https://gemini.google.com.evil.invalid","/oauth/register","POST","content-type",403},
+		{"null","/mcp","POST","authorization",403},
+		{geminiOrigin,"/oauth/register","DELETE","content-type",400},
+		{geminiOrigin,"/oauth/register","POST","x-unexpected",400},
+		{geminiOrigin,"/admin/approve","POST","content-type",404},
+	}{
+		r:=httptest.NewRequest("OPTIONS",bad.path,nil)
+		r.Header.Set("Origin",bad.origin);r.Header.Set("Access-Control-Request-Method",bad.method);r.Header.Set("Access-Control-Request-Headers",bad.headers)
+		w:=httptest.NewRecorder();h.p.ServeHTTP(w,r)
+		if w.Code!=bad.status{t.Fatalf("bad preflight %s: %d",bad.path,w.Code)}
+		if bad.origin!=geminiOrigin && w.Header().Get("Access-Control-Allow-Origin")!=""{t.Fatal("arbitrary origin reflected")}
+	}
+	// OAuth handlers still accept non-browser/protocol traffic without granting
+	// an arbitrary site permission to read its response.
+	r:=httptest.NewRequest("POST","/oauth/register",strings.NewReader(body));r.Header.Set("Content-Type","application/json");r.Header.Set("Origin","https://other.invalid")
+	w=httptest.NewRecorder();h.p.ServeHTTP(w,r)
+	if w.Code!=201 || w.Header().Get("Access-Control-Allow-Origin")!=""{t.Fatal("public OAuth route incorrectly blocked or opened to CORS")}
+	r=httptest.NewRequest("POST","/mcp",strings.NewReader("{}"));r.Header.Set("Origin","https://other.invalid")
+	w=httptest.NewRecorder();h.p.ServeHTTP(w,r)
+	if w.Code!=403 || w.Header().Get("Access-Control-Allow-Origin")!=""{t.Fatal("MCP invalid origin not rejected")}
+	for _,event:=range []string{"cors_preflight_register","cors_preflight_mcp","origin_rejected","method_rejected","header_rejected","cors_mcp"}{if !strings.Contains(h.logs.String(),event){t.Fatalf("missing diagnostic %s",event)}}
+	if strings.Contains(h.logs.String(),"https://gemini.google.com.evil.invalid"){t.Fatal("untrusted origin logged verbatim")}
 }
