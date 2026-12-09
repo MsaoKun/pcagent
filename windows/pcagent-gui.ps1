@@ -84,11 +84,17 @@ $btnCopy.Text = 'AIに渡す情報をコピー'
 $btnCopy.Location = New-Object System.Drawing.Point(24, $script:rowY)
 $btnCopy.Size = New-Object System.Drawing.Size(220, 28)
 $btnCopy.Add_Click({
+    if (Test-ServerActionBusy) {
+        Set-Status 'サーバー操作中です。鍵リンク・起動・停止の完了後にコピーしてください'
+        return
+    }
     try {
         $linkStatus = Get-PcagentLinkStatus
+        Update-CopyLinkHint $linkStatus
         if ($linkStatus.State -ne 'matched') {
             Set-Status "コピーできませんでした: $($linkStatus.Message)"
-            [void][System.Windows.Forms.MessageBox]::Show("$($linkStatus.Message)`r`n状態が一致していないためコピーできません。設定の「保存・リンク」を確認してください。", 'pcagent', 'OK', 'Warning')
+            $detail = if ($linkStatus.Missing) { $linkStatus.Message } else { "$($linkStatus.Message)"+ "`r`n状態が一致していないためコピーできません。設定の「保存・リンク」を確認してください。" }
+            [void][System.Windows.Forms.MessageBox]::Show($form, $detail, 'pcagent', 'OK', 'Warning')
             return
         }
         $text = Get-HandoffText
@@ -101,6 +107,13 @@ $btnCopy.Add_Click({
     }
 })
 $form.Controls.Add($btnCopy)
+$lblCopyLink = New-Object System.Windows.Forms.Label
+$lblCopyLink.Text = '鍵フォルダ確認中…'
+$lblCopyLink.Location = New-Object System.Drawing.Point(252, $script:rowY)
+$lblCopyLink.Size = New-Object System.Drawing.Size(264, 28)
+$lblCopyLink.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+$lblCopyLink.ForeColor = [System.Drawing.Color]::DimGray
+$form.Controls.Add($lblCopyLink)
 $script:rowY += 36
 
 # ================================================================ 最近の接続
@@ -357,40 +370,63 @@ function Add-StatusLine {
     param([string]$Text)
     $messages.AppendText("$Text`r`n")
 }
-$script:ToastForm = $null
+function Update-CopyLinkHint {
+    param($Link)
+    $lblCopyLink.Text = if ($null -eq $Link) { '鍵フォルダ確認中…' }
+        elseif ($Link.State -eq 'matched') { '' }
+        elseif ($Link.Missing) { '鍵未配置・設定の「参照」を確認' }
+        elseif ($Link.State -eq 'pending') { '鍵更新・コピー完了待ち' }
+        else { '鍵リンク未確認（コピー時に詳細表示）' }
+}
+
+# A child label is non-activating: no secondary window, no focus transfer.
+$script:ToastLabel = $null
 $script:ToastTimer = $null
+function Close-Toast {
+    $timer = $script:ToastTimer
+    $label = $script:ToastLabel
+    $script:ToastTimer = $null
+    $script:ToastLabel = $null
+    try {
+        if ($timer) { try { $timer.Stop() } finally { $timer.Dispose() } }
+    } finally {
+        if ($label) {
+            try { if ($label.Parent) { $label.Parent.Controls.Remove($label) } }
+            finally { $label.Dispose() }
+        }
+    }
+}
+
 function Show-Toast {
     param([string]$Text)
     try {
-        if ($script:ToastTimer) { $script:ToastTimer.Stop(); $script:ToastTimer.Dispose(); $script:ToastTimer = $null }
-        if ($script:ToastForm) { $script:ToastForm.Close(); $script:ToastForm.Dispose(); $script:ToastForm = $null }
-        $toast = New-Object System.Windows.Forms.Form
-        $toast.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
-        $toast.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
-        $toast.ShowInTaskbar = $false
-        $toast.TopMost = $true
-        $toast.BackColor = [System.Drawing.Color]::FromArgb(48, 48, 48)
-        $toast.Size = New-Object System.Drawing.Size(240, 46)
-        $area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-        $toast.Location = New-Object System.Drawing.Point(($area.Right - $toast.Width - 16), ($area.Bottom - $toast.Height - 16))
+        Close-Toast
         $label = New-Object System.Windows.Forms.Label
+        $script:ToastLabel = $label
         $label.Text = $Text
+        $label.BackColor = [System.Drawing.Color]::FromArgb(48, 48, 48)
         $label.ForeColor = [System.Drawing.Color]::White
         $label.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
-        $label.Dock = [System.Windows.Forms.DockStyle]::Fill
-        $toast.Controls.Add($label)
-        $script:ToastForm = $toast
+        $label.Size = New-Object System.Drawing.Size(240, 36)
+        $label.Location = New-Object System.Drawing.Point(
+            ([Math]::Max(0, $form.ClientSize.Width - $label.Width - 12)),
+            ([Math]::Max(0, $form.ClientSize.Height - $label.Height - 12)))
+        $label.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right
+        $form.Controls.Add($label)
+        $label.BringToFront()
         $timer = New-Object System.Windows.Forms.Timer
-        $timer.Interval = 1800
         $script:ToastTimer = $timer
+        $timer.Interval = 1800
         $timer.Add_Tick({
-            if ($script:ToastTimer) { $script:ToastTimer.Stop(); $script:ToastTimer.Dispose(); $script:ToastTimer = $null }
-            if ($script:ToastForm) { $script:ToastForm.Close(); $script:ToastForm.Dispose(); $script:ToastForm = $null }
+            param($sender, $e)
+            if ([object]::ReferenceEquals($sender, $script:ToastTimer)) { Close-Toast }
         })
-        $toast.Add_Shown({ if ($script:ToastTimer) { $script:ToastTimer.Start() } })
-        $toast.Show()
-        [void]$form.Activate()
-    } catch { }
+        $timer.Start()
+    } catch {
+        # Clipboard copy already succeeded. A notification failure must not
+        # turn it into a reported copy failure or leave a timer behind.
+        try { Close-Toast } catch {}
+    }
 }
 
 # 接続情報・鍵・パスのラベル更新
@@ -478,6 +514,7 @@ function Request-ServerAction {
         $lblFunnel.Text = '確認中…'
         Set-Status 'サーバーを停止しています…'
     } elseif ($Action -eq 'link') {
+        Update-CopyLinkHint $null
         $lblServer.Text = '鍵リンク処理中…'
         Set-Status '鍵をリンクしています（旧鍵の失効・必要に応じ再起動）…'
     } else {
@@ -572,6 +609,7 @@ function Complete-StatusWorker {
     }
     if ($w.Action -eq 'status' -and $data -and $data.Link -and -not $script:RevokeArmed) {
         $link = $data.Link
+        Update-CopyLinkHint $link
         if ($link.Message -ne $script:LastLinkNotice) { Set-Status $link.Message; $script:LastLinkNotice = $link.Message }
         if ($link.State -eq 'changed') {
             $fingerprint = "$($link.Folder)|$($link.KeyId)|$($link.Expires)"
@@ -610,6 +648,10 @@ function Invoke-FirstRunIfNeeded {
         if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
         $r = Initialize-Pcagent
         Set-Status $r.Message
+        if ($r.Ok) {
+            Update-CopyLinkHint (Get-PcagentLinkStatus)
+            [void][System.Windows.Forms.MessageBox]::Show($form, $r.Message, 'pcagent 初期設定・鍵の配置', 'OK', 'Information')
+        }
     }
 }
 
@@ -635,6 +677,7 @@ $form.Add_FormClosing({
 $timer.Start()
 try { [void]$form.ShowDialog() }
 finally {
+    try { Close-Toast } catch {}
     $timer.Stop()
     $timer.Dispose()
     if ($null -ne $script:Worker) {

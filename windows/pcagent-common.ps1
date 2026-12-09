@@ -47,6 +47,20 @@ function Resolve-ScriptPath {
     return [System.IO.Path]::GetFullPath((Join-Path (Get-ScriptRoot) $Path))
 }
 
+# Compare folder spellings, not their on-disk identities. Do not treat
+# empty or current-drive-relative paths as equivalent to any folder.
+function Test-PcagentSameFolder {
+    param([string]$Left, [string]$Right)
+    if ([string]::IsNullOrWhiteSpace($Left) -or [string]::IsNullOrWhiteSpace($Right)) { return $false }
+    if ($Left -match '^(?:[A-Za-z]:(?![\\/])|[\\/](?![\\/]))' -or
+        $Right -match '^(?:[A-Za-z]:(?![\\/])|[\\/](?![\\/]))') { return $false }
+    try {
+        $a = (Resolve-ScriptPath $Left).TrimEnd('\','/')
+        $b = (Resolve-ScriptPath $Right).TrimEnd('\','/')
+        return [string]::Equals($a, $b, [StringComparison]::OrdinalIgnoreCase)
+    } catch { return $false }
+}
+
 # pcagent-settings.txt を 1 パス 1 行で読む。無ければ既定値でファイルを作る。
 # 古い項目名（KEY_FOLDER / DATA_DIR / INSTALL_DIR / LISTEN）もそのまま読む。
 function Get-PcagentConfig {
@@ -749,8 +763,9 @@ function Invoke-InitializePcagentInternal {
 初期設定が完了しました（鍵ID: $credId、期限 $Expires）。
 
 次の手順:
-1. $($Config['VM_KEYS_DIR']) の中身3点（client.key、client.pub、token）だけを Google Drive の鍵フォルダ（$keyFolder）にコピーしてください。
-2. 接続する側で /tmp/pcctl にコピーして pcctl で接続できます。
+1. $($Config['VM_KEYS_DIR']) の中身3点（client.key、client.pub、token）だけを実際に使用する Google Drive の鍵フォルダへコピーしてください。
+2. GUI の設定でそのフォルダを選択し、「保存・リンク」を実行してください（現在の設定先: $keyFolder）。
+3. 鍵フォルダと登録の一致確認後に「AIに渡す情報をコピー」が利用できます。
 "@
     return [pscustomobject]@{ Ok = $true; Message = $msg }
 }
@@ -1107,11 +1122,19 @@ function Get-PcagentLinkStatus {
     $cfg = Get-PcagentConfig
     if (Test-PcagentRotationPending -Config $cfg) { return [pscustomobject]@{ State='pending'; Message='ローカルの鍵更新が未完了です。コピー・旧鍵失効を先に完了してください' } }
     $probe = Get-PcagentFolderLink -Config $cfg
-    if (-not $probe.Ok) { return [pscustomobject]@{ State='warning'; Message=$probe.Message } }
+    if (-not $probe.Ok) {
+        if ($probe.Missing) {
+            $message = "鍵フォルダ未配置または同期未完了: $($cfg['KEY_FOLDER']) に client.key と token が必要です。現在の登録は変更しません。"
+            $message += [Environment]::NewLine + "初回生成した現在の鍵一式が $($cfg['VM_KEYS_DIR']) にある場合は、その3点を実際の Drive 鍵フォルダへコピーしてください。既存の鍵がある場合はそのフォルダを使用してください。"
+            $message += [Environment]::NewLine + '設定の「参照」で実在する鍵フォルダを選び、「保存・リンク」を実行してください。同期完了・登録一致後に接続情報をコピーできます。'
+            return [pscustomobject]@{ State='warning'; Missing=$true; Message=$message }
+        }
+        return [pscustomobject]@{ State='warning'; Missing=$false; Message=$probe.Message }
+    }
     $old = Read-KeyInfo
     if ($probe.State -eq 'registered' -and $probe.KeyId -ceq $old['CREDENTIAL_ID'] -and
         $probe.Expires -eq $old['EXPIRES'] -and
-        (Resolve-ScriptPath $old['LINK_FOLDER']) -eq (Resolve-ScriptPath $cfg['KEY_FOLDER'])) {
+        (Test-PcagentSameFolder $old['LINK_FOLDER'] $cfg['KEY_FOLDER'])) {
         return [pscustomobject]@{ State='matched'; Message='鍵フォルダ・登録一致' }
     }
     if ($probe.State -eq 'legacy') {
@@ -1128,7 +1151,7 @@ function Invoke-PcagentFolderRelink {
         $cfg = Get-PcagentConfig
         $next = $cfg.Clone()
         $next['KEY_FOLDER'] = Resolve-ScriptPath $Folder
-        if ($ExpectedId -and $next['KEY_FOLDER'] -ne $cfg['KEY_FOLDER']) { throw 'configured folder changed' }
+        if ($ExpectedId -and -not (Test-PcagentSameFolder $Folder $cfg['KEY_FOLDER'])) { throw 'configured folder changed' }
         if (Test-PcagentRotationPending -Config $cfg) { throw 'rotation pending' }
         $probe = Get-PcagentFolderLink -Config $next
         if (-not $probe.Ok) { return $probe }
@@ -1137,9 +1160,9 @@ function Invoke-PcagentFolderRelink {
             return [pscustomobject]@{ Ok=$false; Message='未登録の旧形式の鍵は自動取り込みできません。同期完了を確認し、明示的に保存・リンクしてください' }
         }
         $old = Read-KeyInfo
-        if ((Resolve-ScriptPath $cfg['KEY_FOLDER']) -eq $next['KEY_FOLDER'] -and $probe.State -eq 'registered' -and
+        if ((Test-PcagentSameFolder $cfg['KEY_FOLDER'] $next['KEY_FOLDER']) -and $probe.State -eq 'registered' -and
             $probe.KeyId -ceq $old['CREDENTIAL_ID'] -and $probe.Expires -eq $old['EXPIRES'] -and
-            (-not $old['LINK_FOLDER'] -or $old['LINK_FOLDER'] -eq $next['KEY_FOLDER'])) {
+            (-not $old['LINK_FOLDER'] -or (Test-PcagentSameFolder $old['LINK_FOLDER'] $next['KEY_FOLDER']))) {
             # Adopt metadata for a legacy existing link without restarting.
             if (-not $old['LINK_FOLDER']) { Write-KeyInfo -CredentialId $probe.KeyId -Expires $probe.Expires -Config $next }
             return [pscustomobject]@{ Ok=$true; Message='現在の鍵は登録済みです（期限変更・再起動なし）' }
@@ -1198,10 +1221,10 @@ function Test-PcagentDriveKey {
 function Test-PcagentRotationTarget {
     param([hashtable]$Config, [hashtable]$RotationConfig)
     if (-not $Config -or -not $RotationConfig) { return $false }
-    foreach ($name in @('DATA_DIR','KEY_DIR','VM_KEYS_DIR','LISTEN','KEY_FOLDER')) {
+    foreach ($name in @('DATA_DIR','KEY_DIR','VM_KEYS_DIR','LISTEN')) {
         if (-not $Config[$name] -or $Config[$name] -ne $RotationConfig[$name]) { return $false }
     }
-    return $true
+    return (Test-PcagentSameFolder $Config['KEY_FOLDER'] $RotationConfig['KEY_FOLDER'])
 }
 
 function Revoke-PcagentOldKey {

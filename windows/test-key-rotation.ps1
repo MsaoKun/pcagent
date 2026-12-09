@@ -104,9 +104,51 @@ try {
     Assert-True (@(Get-ChildItem -LiteralPath $manage -Force).Count -eq 1) 'first run management contains metadata only'
     $idA = (Read-KeyInfo)['CREDENTIAL_ID']
     $drive = $layout.KEY_FOLDER
+    # Reproduce the b650 first-run state: credentials are registered, but
+    # the configured import folder has not been created/copied yet.
+    Assert-True (-not (Test-Path -LiteralPath $drive)) 'first run does not populate import folder'
+    $initialStore = (Get-FileHash -LiteralPath (Join-Path $layout.DATA_DIR 'credentials.json')).Hash
+    $missingStatus = Get-PcagentLinkStatus
+    Assert-True ($missingStatus.State -eq 'warning' -and $missingStatus.Missing) 'missing KEY_FOLDER is warning even with a valid local credential'
+    Assert-True ($missingStatus.Message.Contains($drive) -and $missingStatus.Message.Contains($vm) -and $missingStatus.Message.Contains('保存・リンク')) 'missing-folder warning gives copy source, destination and next action'
+    Assert-True ((Get-FileHash -LiteralPath (Join-Path $layout.DATA_DIR 'credentials.json')).Hash -eq $initialStore) 'missing-folder check is read only'
+    Assert-True (Test-PcagentSameFolder 'drive' $drive) 'relative vs absolute'
+    Assert-True (Test-PcagentSameFolder '.\drive\' ($drive.ToUpperInvariant())) 'dot, trailing slash and case'
+    Assert-True (-not (Test-PcagentSameFolder '' '')) 'two empty paths are not equal'
+    Assert-True (-not (Test-PcagentSameFolder '' $drive)) 'empty vs existing path'
+    Assert-True (-not (Test-PcagentSameFolder 'C:drive' $drive)) 'drive-relative path is ambiguous'
+    Assert-True (-not (Test-PcagentSameFolder 'different-folder' $drive)) 'different folder'
+    $relativeSnapshot = $layout.Clone()
+    $relativeSnapshot.KEY_FOLDER = '.\drive\'
+    Assert-True (Test-PcagentRotationTarget -Config $layout -RotationConfig $relativeSnapshot) 'rotation folder comparison uses same normalization'
+    $relativeSnapshot.KEY_FOLDER = 'different-folder'
+    Assert-True (-not (Test-PcagentRotationTarget -Config $layout -RotationConfig $relativeSnapshot)) 'rotation rejects different folder'
     [void](New-Item -ItemType Directory -Path $drive)
     foreach ($name in $assertNames) { Move-Item -LiteralPath (Join-Path $vm $name) -Destination (Join-Path $drive $name) }
     Remove-Item -LiteralPath $vm
+    Assert-True ((Get-PcagentLinkStatus).State -eq 'matched') 'copy into actual import folder resolves first-run warning'
+    # Test the real status and relink shortcut, not just the helper.
+    $originalSettings = [IO.File]::ReadAllBytes($settings)
+    $infoPath = Get-KeyInfoPath
+    $originalInfo = [IO.File]::ReadAllBytes($infoPath)
+    try {
+        $settingsLines = [IO.File]::ReadAllLines($settings)
+        $settingsLines = @($settingsLines | ForEach-Object { if ($_ -match '^KEY_FOLDER=') { 'KEY_FOLDER=.\drive\' } else { $_ } })
+        [IO.File]::WriteAllLines($settings, [string[]]$settingsLines)
+        [IO.File]::WriteAllLines($infoPath, [string[]]@("CREDENTIAL_ID=$idA","EXPIRES=$date",'LINK_FOLDER=drive'))
+        Assert-True ((Get-PcagentLinkStatus).State -eq 'matched') 'relative metadata and absolute runtime path with trailing separator match'
+        $same = Invoke-PcagentFolderRelink -Folder $drive -ExpiresDate $date -CommonPath 'unused' -ExpectedId $idA
+        Assert-True ($same.Ok -and $same.Message.Contains('再起動なし')) 'auto relink accepts equivalent path and takes no-restart shortcut'
+        [IO.File]::WriteAllLines($infoPath, [string[]]@("CREDENTIAL_ID=$idA","EXPIRES=$date",'LINK_FOLDER='))
+        Assert-True ((Get-PcagentLinkStatus).State -eq 'changed') 'empty LINK_FOLDER cannot match even with correct credentials'
+        $adopt = Invoke-PcagentFolderRelink -Folder $drive -ExpiresDate $date -CommonPath 'unused' -ExpectedId $idA
+        Assert-True ($adopt.Ok -and $adopt.Message.Contains('再起動なし') -and (Get-PcagentLinkStatus).State -eq 'matched') 'missing metadata is adopted without restart'
+        Assert-True ((Get-FileHash -LiteralPath (Join-Path $layout.DATA_DIR 'credentials.json')).Hash -eq $initialStore) 'path spelling and adoption do not change credentials'
+    } finally {
+        [IO.File]::WriteAllBytes($settings, $originalSettings)
+        [IO.File]::WriteAllBytes($infoPath, $originalInfo)
+    }
+    Write-Host 'Relative/absolute path, first-run missing folder and empty LINK_FOLDER tests passed'
     $metadataHash = (Get-FileHash -LiteralPath (Get-KeyInfoPath)).Hash
     Assert-True (-not (Get-PcagentIsFirstRun)) 'existing Drive-only installation not first run'
     [void](Get-PcagentConfig)
