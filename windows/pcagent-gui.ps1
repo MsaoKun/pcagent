@@ -27,6 +27,8 @@ $script:LinkExpected = ''
 $script:LastLinkAttempt = ''
 $script:LastLinkNotice = ''
 $script:NextRefresh = [DateTime]::UtcNow
+$script:LastSnapshot = $null
+$script:McpDialog = $null
 $script:CommonPath = Join-Path $PSScriptRoot 'pcagent-common.ps1'
 
 # ---------------------------------------------------------------- ウィンドウ
@@ -159,6 +161,23 @@ $btnStop.Size = New-Object System.Drawing.Size(100, 28)
 $btnStop.Enabled = $true
 $btnStop.Add_Click({ Request-ServerAction 'stop' })
 $form.Controls.Add($btnStop)
+
+$lblMcp = New-Object System.Windows.Forms.Label
+$lblMcp.Text = 'MCP: 確認中'
+$lblMcp.Location = New-Object System.Drawing.Point(244, $script:rowY)
+$lblMcp.Size = New-Object System.Drawing.Size(126, 28)
+$lblMcp.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+$form.Controls.Add($lblMcp)
+
+$btnMcp = New-Object System.Windows.Forms.Button
+$btnMcp.Text = 'MCP 管理'
+$btnMcp.Location = New-Object System.Drawing.Point(374, $script:rowY)
+$btnMcp.Size = New-Object System.Drawing.Size(130, 28)
+$btnMcp.Add_Click({
+    if (Test-ServerActionBusy) { Set-Status 'サーバー操作中です'; return }
+    Show-McpDialog
+})
+$form.Controls.Add($btnMcp)
 $script:rowY += 36
 
 # ================================================================ 鍵
@@ -566,6 +585,8 @@ function Request-ServerAction {
 
 function Update-StatusView {
     param($Snapshot, [string]$Action = 'status')
+    $script:LastSnapshot = $Snapshot
+    Update-McpIndicator
     if ($null -eq $Snapshot) {
         $lblServer.Text = '不明（状態取得失敗）'
         $lblFunnel.Text = '不明'
@@ -677,6 +698,277 @@ function Complete-StatusWorker {
                 Request-ServerAction 'link'
             }
         } elseif ($link.State -eq 'matched') { $script:LastLinkAttempt = '' }
+    }
+}
+
+
+# ---------------------------------------------------------------- MCP 管理（メイン画面の高さは変更しない）
+function Update-McpIndicator {
+    $view = if ($script:LastSnapshot) { $script:LastSnapshot.Mcp } else { $null }
+    $lblMcp.ForeColor = [System.Drawing.Color]::DimGray
+    $lblMcp.Text = if (-not $view) { 'MCP: 不明' }
+        elseif ($view.State -eq 'stopped') { if ($view.Configured) { 'MCP: 次回 ON' } else { 'MCP: OFF' } }
+        elseif ($view.State -eq 'on' -and $view.Configured) { 'MCP: ON' }
+        elseif ($view.State -eq 'off' -and -not $view.Configured) { 'MCP: OFF' }
+        else { 'MCP: 要確認' }
+    if ($view -and $view.State -eq 'on') { $lblMcp.ForeColor = [System.Drawing.Color]::DarkGreen }
+    if ($lblMcp.Text -eq 'MCP: 要確認') { $lblMcp.ForeColor = [System.Drawing.Color]::DarkOrange }
+}
+
+function Get-McpSelectedRow {
+    $d = $script:McpDialog
+    if ($d -and $d.List.SelectedItems.Count -eq 1) { return $d.List.SelectedItems[0].Tag }
+    return $null
+}
+
+function Update-McpDialogButtons {
+    $d = $script:McpDialog
+    if (-not $d) { return }
+    $view = if ($script:LastSnapshot) { $script:LastSnapshot.Mcp } else { $null }
+    $idle = -not $d.Busy -and -not (Test-ServerActionBusy)
+    $stopped = $view -and $view.State -eq 'stopped'
+    $ready = $view -and $view.State -eq 'on' -and $view.Origin -ceq $d.Origin
+    $d.EnabledBox.Enabled = $idle -and $stopped
+    $d.Apply.Enabled = $d.EnabledBox.Enabled -and ($d.EnabledBox.Checked -ne $d.Configured)
+    $d.Open.Enabled = $idle -and $ready -and $d.ListValid
+    $d.CloseEnrollment.Enabled = $idle -and $d.ListValid
+    $row = Get-McpSelectedRow
+    $pending = $row -and $row.request_id -and -not $row.decision
+    $grant = $row -and $row.grant_id -and $row.revoked -ceq 'false'
+    $d.Approve.Enabled = $idle -and $ready -and $d.ListValid -and $pending
+    $d.Deny.Enabled = $idle -and $ready -and $d.ListValid -and $pending
+    $d.Revoke.Enabled = $idle -and $d.ListValid -and $grant
+    $d.Refresh.Enabled = $idle
+    $d.Detail.Text = if ($row) {
+        @("Client ID: $($row.client_id)", "Request / Grant ID: $($row.request_id)$($row.grant_id)",
+          "アプリ名（自己申告）: $($row.client_name_unverified)", "scope: $($row.scope)",
+          "権限: $($row.capability)", "Callback: $($row.redirect_uri)", "期限（UTC）: $($row.expires)") -join [Environment]::NewLine
+    } else { '一覧から連携リクエストまたは Grant を選択してください。' }
+}
+
+function Refresh-McpDialog {
+    $d = $script:McpDialog
+    if (-not $d -or $d.Busy) { return }
+    if (Test-ServerActionBusy) { $d.ListValid = $false; Update-McpDialogButtons; return }
+    $d.Busy = $true
+    try {
+        $cfg = Get-PcagentConfig
+        $view = if ($script:LastSnapshot) { $script:LastSnapshot.Mcp } else { $null }
+        # Use one exact store/origin for this dialog. Never operate on a new
+        # data directory or hostname using a selection from the old one.
+        if (-not (Test-PcagentSameFolder $cfg['DATA_DIR'] $d.DataDir)) { throw 'データフォルダが変わりました。管理画面を開き直してください' }
+        $configured = $cfg['MCP_ENABLED'] -eq 'true'
+        if ($configured -ne $d.Configured) { $d.Configured = $configured; $d.EnabledBox.Checked = $configured }
+        $d.Runtime.Text = if ($view) { "稼働状態: $($view.State)   /   設定: $(if ($configured) { 'ON' } else { 'OFF' })" } else { '稼働状態: 不明' }
+        if ($view -and $view.Origin -and $view.Origin -cne $d.Origin) { throw '公開 URL が変わりました。管理画面を開き直してください' }
+        $rows = @()
+        $exists = Test-Path -LiteralPath (Join-Path $d.DataDir 'oauth.json') -PathType Leaf
+        if ($exists) {
+            if (-not $d.Origin) { throw '公開 URL を確認できません。Tailscale を確認してください' }
+            $rows = @(Invoke-PcagentMcpAdmin -Action list -Config $cfg -Origin $d.Origin)
+        }
+        $selected = Get-McpSelectedRow
+        $selectedId = if ($selected) { [string]$selected.request_id + [string]$selected.grant_id } else { '' }
+        $d.List.BeginUpdate()
+        try {
+            $d.List.Items.Clear()
+            foreach ($row in $rows) {
+                if ($null -eq $row) { continue }
+                $pending = [bool]$row.request_id
+                $id = if ($pending) { [string]$row.request_id } else { [string]$row.grant_id }
+                if ($pending) {
+                    if ($id -cnotmatch '^req_[A-Za-z0-9_-]{43}$') { throw '不正なリクエスト ID' }
+                    $state = if ($row.decision -eq 'approve') { '承認済・交換待ち' } elseif ($row.decision -eq 'deny') { '拒否済' } else { '承認待ち' }
+                } else {
+                    if ($id -cnotmatch '^grant_[A-Za-z0-9_-]{43}$') { throw '不正な Grant ID' }
+                    $state = if ($row.revoked -ceq 'true') { '失効済' } else { '連携済' }
+                }
+                $name = if ($row.client_name_unverified) { [string]$row.client_name_unverified } else { '(名称なし)' }
+                $item = New-Object System.Windows.Forms.ListViewItem($state)
+                [void]$item.SubItems.Add($name)
+                [void]$item.SubItems.Add($id.Substring(0, [Math]::Min(17,$id.Length)) + '…')
+                [void]$item.SubItems.Add([string]$row.expires)
+                $item.Tag = $row
+                [void]$d.List.Items.Add($item)
+                if ($id -ceq $selectedId) { $item.Selected = $true }
+            }
+        } finally { $d.List.EndUpdate() }
+        $d.ListValid = $exists
+        if (-not $exists) { $d.Status.Text = '連携ストアは未作成です。MCP を有効にしてサーバーを起動してください。' }
+        elseif ($d.Status.Text -like '確認失敗:*' -or $d.Status.Text -like '連携ストアは未作成*') { $d.Status.Text = '一覧を更新しました。' }
+    } catch {
+        $d.ListValid = $false
+        $d.List.Items.Clear()
+        $d.Status.Text = "確認失敗: $($_.Exception.Message)"
+    } finally {
+        $d.Busy = $false
+        Update-McpDialogButtons
+    }
+}
+
+function Invoke-McpDialogAction {
+    param([string]$Action)
+    $d = $script:McpDialog
+    if (-not $d -or $d.Busy -or (Test-ServerActionBusy)) { return }
+    # Re-read the list and preserve identity across confirmation. A modal
+    # confirmation can pump timers: suppress refresh while it is active.
+    $row = Get-McpSelectedRow
+    $d.Busy = $true
+    Update-McpDialogButtons
+    try {
+        $cfg = Get-PcagentConfig
+        if (-not (Test-PcagentSameFolder $cfg['DATA_DIR'] $d.DataDir)) { throw 'データフォルダが変わりました。開き直してください' }
+        if ($Action -eq 'apply') {
+            $enable = $d.EnabledBox.Checked
+            if ($enable) {
+                $answer = [System.Windows.Forms.MessageBox]::Show($d.Form, 'MCP を有効にすると、新規に承認した連携は要求された権限に応じて PC のファイル操作・コマンド実行ができます。既存 pcctl と同じ信頼モデルで、サンドボックスではありません。設定を保存しますか？', 'MCP 有効化', 'YesNo', 'Warning')
+                if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+            }
+            if (Test-ServerActionBusy) { throw 'サーバー操作中です' }
+            $script:Config = Set-PcagentMcpEnabled -Enabled $enable
+            $d.Configured = $enable
+            $d.Status.Text = '設定を保存しました。次回サーバー起動時から適用します。'
+            Refresh-Status
+            return
+        }
+        if (-not $d.ListValid) { throw '一覧を確認できません。更新してください' }
+        $id = ''
+        if ($Action -in @('approve','deny')) {
+            if (-not $row -or -not $row.request_id -or $row.decision) { throw '未決定のリクエストを選択してください' }
+            $id = [string]$row.request_id
+            if ($Action -eq 'approve') {
+                $message = "ブラウザの Request ID と一致することを確認してください。" + [Environment]::NewLine + [Environment]::NewLine +
+                    "Request ID: $id" + [Environment]::NewLine + "Client ID: $($row.client_id)" + [Environment]::NewLine +
+                    "Callback: $($row.redirect_uri)" + [Environment]::NewLine + "scope: $($row.scope)" + [Environment]::NewLine + "権限: $($row.capability)"
+                if ([System.Windows.Forms.MessageBox]::Show($d.Form,$message,'MCP 承認','YesNo','Warning') -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+            }
+        } elseif ($Action -eq 'revoke') {
+            if (-not $row -or -not $row.grant_id -or $row.revoked -cne 'false') { throw '有効な Grant を選択してください' }
+            $id = [string]$row.grant_id
+            if ([System.Windows.Forms.MessageBox]::Show($d.Form,("Grant を失効させますか？ 後続の呼び出しは拒否されます。受理済みのジョブは自動停止しません。" + [Environment]::NewLine + $id),'MCP 失効','YesNo','Warning') -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        }
+        if (Test-ServerActionBusy) { throw 'サーバー操作中です' }
+        $actual = Get-PcagentMcpOrigin
+        $cfg = Get-PcagentConfig
+        if (-not (Test-PcagentSameFolder $cfg['DATA_DIR'] $d.DataDir) -or -not $actual -or $actual -cne $d.Origin) { throw '管理対象が変わりました。開き直してください' }
+        if ($Action -in @('open','approve','deny')) {
+            $view = Get-PcagentMcpView -Config $cfg -Runtime (Get-PcagentRuntimeState) -Origin $actual
+            if ($view.State -ne 'on') { throw 'MCP の起動状態を確認できません' }
+        }
+        [void](Invoke-PcagentMcpAdmin -Action $Action -Id $id -Config $cfg -Origin $actual)
+        $d.Status.Text = switch ($Action) {
+            'open' { '新規連携を5分間受け付けます。端末のブラウザから /mcp を登録してください。' }
+            'close' { '新規連携の受付を停止しました。' }
+            'approve' { '承認しました。元のブラウザで連携を完了してください。' }
+            'deny' { 'リクエストを拒否しました。' }
+            'revoke' { 'Grant を失効しました。' }
+        }
+    } catch { $d.Status.Text = "確認失敗: $($_.Exception.Message)" }
+    finally {
+        $d.Busy = $false
+        Refresh-McpDialog
+    }
+}
+
+function Show-McpDialog {
+    if ($script:McpDialog) { return }
+    $cfg = Get-PcagentConfig
+    $view = if ($script:LastSnapshot) { $script:LastSnapshot.Mcp } else { $null }
+    $origin = if ($view) { [string]$view.Origin } else { '' }
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = 'pcagent — MCP 管理'
+    $dlg.ClientSize = New-Object System.Drawing.Size(670, 455)
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.FormBorderStyle = 'FixedDialog'
+    $dlg.MinimizeBox = $false
+    $dlg.MaximizeBox = $false
+    $dlg.ShowInTaskbar = $false
+    $timerMcp = New-Object System.Windows.Forms.Timer
+    $timerMcp.Interval = 2000
+    try {
+        $d = [pscustomobject]@{ Form=$dlg; Origin=$origin; DataDir=$cfg['DATA_DIR']; Configured=($cfg['MCP_ENABLED'] -eq 'true'); Busy=$false; ListValid=$false;
+            EnabledBox=$null; Apply=$null; Runtime=$null; List=$null; Detail=$null; Status=$null;
+            Open=$null; CloseEnrollment=$null; Approve=$null; Deny=$null; Revoke=$null; Refresh=$null }
+        $script:McpDialog = $d
+        $d.EnabledBox = New-Object System.Windows.Forms.CheckBox
+        $d.EnabledBox.Text = 'MCP を有効にする（停止中に変更）'
+        $d.EnabledBox.Location = New-Object System.Drawing.Point(12,12)
+        $d.EnabledBox.Size = New-Object System.Drawing.Size(310,26)
+        $d.EnabledBox.Checked = $d.Configured
+        $dlg.Controls.Add($d.EnabledBox)
+        $d.EnabledBox.Add_CheckedChanged({ Update-McpDialogButtons })
+        $d.Runtime = New-Object System.Windows.Forms.Label
+        $d.Runtime.Location = New-Object System.Drawing.Point(12,43)
+        $d.Runtime.Size = New-Object System.Drawing.Size(644,20)
+        $dlg.Controls.Add($d.Runtime)
+        $urlLabel = New-Object System.Windows.Forms.TextBox
+        $urlLabel.Location = New-Object System.Drawing.Point(12,66)
+        $urlLabel.Size = New-Object System.Drawing.Size(644,23)
+        $urlLabel.ReadOnly = $true
+        $urlLabel.Text = if ($origin) { "$origin/mcp" } else { '公開 URL 未確認' }
+        $dlg.Controls.Add($urlLabel)
+        $d.List = New-Object System.Windows.Forms.ListView
+        $d.List.Location = New-Object System.Drawing.Point(12,125)
+        $d.List.Size = New-Object System.Drawing.Size(644,142)
+        $d.List.View = 'Details'
+        $d.List.FullRowSelect = $true
+        $d.List.MultiSelect = $false
+        $d.List.HideSelection = $false
+        foreach ($col in @(@('状態',112),@('アプリ（自己申告）',175),@('ID',150),@('期限 UTC',190))) { [void]$d.List.Columns.Add([string]$col[0],[int]$col[1]) }
+        $dlg.Controls.Add($d.List)
+        $d.List.Add_SelectedIndexChanged({ if ($script:McpDialog -and -not $script:McpDialog.Busy) { Update-McpDialogButtons } })
+        $d.Detail = New-Object System.Windows.Forms.TextBox
+        $d.Detail.Location = New-Object System.Drawing.Point(12,273)
+        $d.Detail.Size = New-Object System.Drawing.Size(644,105)
+        $d.Detail.Multiline = $true
+        $d.Detail.ReadOnly = $true
+        $d.Detail.ScrollBars = 'Vertical'
+        $dlg.Controls.Add($d.Detail)
+        $d.Status = New-Object System.Windows.Forms.Label
+        $d.Status.Location = New-Object System.Drawing.Point(12,417)
+        $d.Status.Size = New-Object System.Drawing.Size(644,33)
+        $d.Status.Text = '受付開始後5分間有効。画面を閉じても期限まで継続します。'
+        $dlg.Controls.Add($d.Status)
+        foreach ($spec in @(
+            @('Apply','設定保存',330,12,105),
+            @('Open','新規連携を受付',12,94,146),
+            @('CloseEnrollment','受付停止',164,94,110),
+            @('Refresh','一覧更新',280,94,110),
+            @('Approve','承認',12,383,105),
+            @('Deny','拒否',123,383,105),
+            @('Revoke','Grant 失効',234,383,120)
+        )) {
+            $b = New-Object System.Windows.Forms.Button
+            $b.Text = $spec[1]
+            $b.Location = New-Object System.Drawing.Point([int]$spec[2],[int]$spec[3])
+            $b.Size = New-Object System.Drawing.Size([int]$spec[4],28)
+            $b.Enabled = $false
+            $d.($spec[0]) = $b
+            $dlg.Controls.Add($b)
+        }
+        $d.Apply.Add_Click({ Invoke-McpDialogAction 'apply' })
+        $d.Open.Add_Click({ Invoke-McpDialogAction 'open' })
+        $d.CloseEnrollment.Add_Click({ Invoke-McpDialogAction 'close' })
+        $d.Refresh.Add_Click({ Refresh-McpDialog })
+        $d.Approve.Add_Click({ Invoke-McpDialogAction 'approve' })
+        $d.Deny.Add_Click({ Invoke-McpDialogAction 'deny' })
+        $d.Revoke.Add_Click({ Invoke-McpDialogAction 'revoke' })
+        $close = New-Object System.Windows.Forms.Button
+        $close.Text = '閉じる'
+        $close.Location = New-Object System.Drawing.Point(551,383)
+        $close.Size = New-Object System.Drawing.Size(105,28)
+        $close.Add_Click({ if ($script:McpDialog -and -not $script:McpDialog.Busy) { $script:McpDialog.Form.Close() } })
+        $dlg.Controls.Add($close)
+        $dlg.Add_FormClosing({ param($sender,$e); if ($script:McpDialog -and $script:McpDialog.Busy) { $e.Cancel = $true } })
+        $timerMcp.Add_Tick({ Refresh-McpDialog })
+        Refresh-McpDialog
+        $timerMcp.Start()
+        [void]$dlg.ShowDialog($form)
+    } finally {
+        $timerMcp.Stop()
+        $timerMcp.Dispose()
+        $script:McpDialog = $null
+        $dlg.Dispose()
     }
 }
 

@@ -45,3 +45,7 @@ Use a separate test data directory and loopback port with a test build, not the 
 ## PR 3 follow-up
 
 The integrated server's operation catalog and new-grant consent are now described in [MCP-OPERATIONS.md](MCP-OPERATIONS.md). This PR 2 document describes the read-only foundation at the PR 2 baseline. The standalone probe and legacy probe-only grants remain synthetic-only. No real operations are granted on upgrade without fresh consent.
+
+## PR 4 follow-up: forced-stop compatibility
+
+The Windows GUI uses the existing forced process-tree stop. PR 4 replaces the two OAuth directory locks with OS-owned exclusive file locks, automatically released on process exit (including forced termination). The zero-length lock files remain on disk; do not delete them. A legacy lock directory from an earlier unmerged development build is rejected, not silently removed. Verify no process owns the store before manually removing any such legacy directory. Crash recovery and restart are tested with a killed helper process. The transaction/commit-before-response model is unchanged.

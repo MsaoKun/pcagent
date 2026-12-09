@@ -40,3 +40,7 @@ The existing REST job store is deliberately shared, including visibility and can
 Use existing audit.jsonl. MCP operation admission/result records carry grant_id, client_id, tool name, validated job_id (when applicable) and connection address; async completion carries the originating principal and job ID. Raw command arguments, file content and OAuth secrets are not written to the new MCP audit entries. As before, existing jobs.json contains the job command and output and is sensitive. Audit remains best-effort as in PR 2 and the REST implementation.
 
 Tests cover new consent, legacy probe grants, scoped listing/calls, real temp-directory file operations and protection, dual authentication isolation, shared job dedup/conflict/visibility, harmless subprocess output, timeout, cancellation, revocation and audit correlation. CI is not live Gemini acceptance. In later real-device acceptance use only the operator's test endpoint and explicitly approved operations, observe the client tool policy and confirmations, and test existing pcctl alongside MCP. No production operation or credential is exercised by CI. GUI controls are PR 4.
+
+## PR 4 GUI
+
+See MCP-GUI.md for the compact management interface, exact machine Funnel origin and stopped-only configuration. The operation catalog, authorization and job machinery remain unchanged.

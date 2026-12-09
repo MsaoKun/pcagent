@@ -55,6 +55,7 @@ jobs:
             if ([Text.Encoding]::ASCII.GetString($bytes) -match '(?<!\r)\n|\r(?!\n)') { throw "Non-CRLF cmd: $($_.Name)" }
           }
           & .\windows\test-lifecycle.ps1
+          & .\windows\test-mcp-gui.ps1
           & .\windows\test-stop-process.ps1
           & .\windows\test-recent-connections.ps1
       - name: Isolated key rotation integration test
