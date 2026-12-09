@@ -11,6 +11,8 @@ Add-Type -AssemblyName System.Drawing
 
 # ---------------------------------------------------------------- 状態
 $script:Config = Get-PcagentConfig
+$script:SavedKeyFolder = $script:Config['KEY_FOLDER']
+$script:CurrentLinkStatus = $null
 $script:KeyInfo = Read-KeyInfo
 $script:LastNewKeyId = ''      # 「鍵を更新」で成功した新しいID（失効確認の対象）
 $script:LastOldKeyId = ''      # 更新前の古いID
@@ -30,7 +32,7 @@ $script:CommonPath = Join-Path $PSScriptRoot 'pcagent-common.ps1'
 # ---------------------------------------------------------------- ウィンドウ
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'pcagent'
-$form.ClientSize = New-Object System.Drawing.Size(540, 716)
+$form.ClientSize = New-Object System.Drawing.Size(540, 716) # Temporary construction size; final height follows content.
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'Sizable'
 $form.AutoScroll = $true
@@ -93,7 +95,7 @@ $btnCopy.Add_Click({
         $linkStatus = Get-PcagentLinkStatus
         Update-CopyLinkHint $linkStatus
         if ($linkStatus.State -ne 'matched') {
-            Set-Status "コピーできませんでした: $($linkStatus.Message)"
+            Set-Status 'コピーできませんでした（鍵リンクを確認）'
             $detail = if ($linkStatus.Missing) { $linkStatus.Message } else { "$($linkStatus.Message)"+ "`r`n状態が一致していないためコピーできません。設定の「保存・リンク」を確認してください。" }
             [void][System.Windows.Forms.MessageBox]::Show($form, $detail, 'pcagent', 'OK', 'Warning')
             return
@@ -197,8 +199,9 @@ $btnRotate.Add_Click({
             $script:RevokeArmed = $true
             $btnRevoke.Enabled = $true
             $script:KeyInfo = Read-KeyInfo
-            Set-Status $r.Message
-            Add-StatusLine $r.DriveCopyMessage
+            Set-Status '鍵を更新しました。Drive へコピーしてください'
+            Update-CopyLinkHint ([pscustomobject]@{ State = 'pending'; Missing = $false })
+            [void][System.Windows.Forms.MessageBox]::Show($form, ($r.Message + [Environment]::NewLine + [Environment]::NewLine + $r.DriveCopyMessage), 'pcagent 鍵更新・コピー手順', 'OK', 'Information')
         } else {
             Set-Status "鍵の更新に失敗しました: $($r.Message)"
         }
@@ -336,6 +339,15 @@ $btnSaveSettings.Add_Click({
     Request-ServerAction 'link'
 })
 $form.Controls.Add($btnSaveSettings)
+$lblLinkState = New-Object System.Windows.Forms.Label
+$lblLinkState.Location = New-Object System.Drawing.Point(260, $script:rowY)
+$lblLinkState.Size = New-Object System.Drawing.Size(256, 26)
+$lblLinkState.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+$lblLinkState.ForeColor = [System.Drawing.Color]::DarkOrange
+$lblLinkState.Font = New-Object System.Drawing.Font($form.Font, [System.Drawing.FontStyle]::Bold)
+$lblLinkState.Text = '！ 確認中'
+$form.Controls.Add($lblLinkState)
+$txtKeyFolder.Add_TextChanged({ Update-LinkIndicator })
 $script:rowY += 34
 
 $lblKeyDir = New-Object System.Windows.Forms.Label
@@ -347,37 +359,51 @@ $lblInstallDir = New-Object System.Windows.Forms.Label
 $lblInstallDir.AutoSize = $true
 $lblInstallDir.Location = New-Object System.Drawing.Point(24, $script:rowY)
 $form.Controls.Add($lblInstallDir)
-$script:rowY += 30
+$script:rowY += 20
 
-# ================================================================ メッセージ欄
-$messages = New-Object System.Windows.Forms.TextBox
-$messages.Multiline = $true
-$messages.ReadOnly = $true
-$messages.ScrollBars = 'Vertical'
-$messages.WordWrap = $false
-$messages.BackColor = [System.Drawing.Color]::White
-$messages.Location = New-Object System.Drawing.Point(12, $script:rowY)
-$messages.Size = New-Object System.Drawing.Size(516, ($form.ClientSize.Height - $script:rowY - 12))
-$messages.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
-$form.Controls.Add($messages)
+# ================================================================ ステータス（最新1件、最大2行）
+$lblStatus = New-Object System.Windows.Forms.Label
+$lblStatus.AutoSize = $false
+$lblStatus.AutoEllipsis = $true
+$lblStatus.ForeColor = [System.Drawing.Color]::DimGray
+$lblStatus.TextAlign = [System.Drawing.ContentAlignment]::TopLeft
+$lblStatus.Location = New-Object System.Drawing.Point(12, $script:rowY)
+$lblStatus.Size = New-Object System.Drawing.Size(516, (2 * $lblStatus.Font.Height + 2))
+$form.Controls.Add($lblStatus)
+# Fixed top-left coordinates allow AutoScroll to expose all rows on shrink.
+$form.ClientSize = New-Object System.Drawing.Size(540, ($lblStatus.Bottom + 10))
+$form.AutoScrollMargin = New-Object System.Drawing.Size(0, 10)
+$statusTip = New-Object System.Windows.Forms.ToolTip
 
 # ================================================================ 状態表示関数
 function Set-Status {
     param([string]$Text)
     $stamp = (Get-Date).ToString('HH:mm:ss')
-    $messages.AppendText("[$stamp] $Text`r`n")
+    $lblStatus.Text = "[$stamp] " + (($Text -replace '\s*[\r\n]+\s*', ' ').Trim())
+    $statusTip.SetToolTip($lblStatus, $Text)
 }
-function Add-StatusLine {
-    param([string]$Text)
-    $messages.AppendText("$Text`r`n")
+
+function Update-LinkIndicator {
+    $dirty = -not (Test-PcagentSameFolder $txtKeyFolder.Text.Trim() $script:SavedKeyFolder)
+    $link = $script:CurrentLinkStatus
+    $mark = if ($dirty) { '！ 未保存・未リンク' }
+        elseif ($null -eq $link) { '！ 確認中' }
+        elseif ($link.State -eq 'matched') { '' }
+        elseif ($link.State -eq 'pending') { '！ 鍵更新未完了' }
+        else { '！ 未リンク' }
+    $lblLinkState.Text = $mark
+    $lblLinkState.Visible = [bool]$mark
 }
+
 function Update-CopyLinkHint {
     param($Link)
+    $script:CurrentLinkStatus = $Link
     $lblCopyLink.Text = if ($null -eq $Link) { '鍵フォルダ確認中…' }
         elseif ($Link.State -eq 'matched') { '' }
         elseif ($Link.Missing) { '鍵未配置・設定の「参照」を確認' }
         elseif ($Link.State -eq 'pending') { '鍵更新・コピー完了待ち' }
         else { '鍵リンク未確認（コピー時に詳細表示）' }
+    Update-LinkIndicator
 }
 
 # A child label is non-activating: no secondary window, no focus transfer.
@@ -490,8 +516,18 @@ function Start-StatusWorker {
                 $result.Message += ' / GUI 側の再確認と一致しません（要確認）'
             }
             $link = $null
-            if ($action -eq 'status' -and -not $skipLink) { try { $link = Get-PcagentLinkStatus } catch {} }
-            [pscustomobject]@{ Result = $result; Snapshot = $snapshot; Link = $link }
+            $savedFolder = ''
+            if ($action -eq 'status') {
+                try {
+                    $savedFolder = (Get-PcagentConfig)['KEY_FOLDER']
+                    if (-not $skipLink) { $link = Get-PcagentLinkStatus }
+                    if (-not (Test-PcagentSameFolder $savedFolder (Get-PcagentConfig)['KEY_FOLDER'])) {
+                        $savedFolder = ''
+                        $link = $null
+                    }
+                } catch { $savedFolder = ''; $link = $null }
+            }
+            [pscustomobject]@{ Result = $result; Snapshot = $snapshot; Link = $link; SavedFolder = $savedFolder }
         }.ToString()).AddArgument($script:CommonPath).AddArgument($Action).AddArgument($script:LinkFolder).AddArgument($script:LinkExpiry).AddArgument($script:LinkLegacy).AddArgument($script:LinkExpected).AddArgument($script:RevokeArmed)
         $script:Worker = [pscustomobject]@{ Pipeline = $ps; Async = $ps.BeginInvoke(); Action = $Action }
     } catch {
@@ -572,6 +608,8 @@ function Update-StatusView {
 function Refresh-Status {
     Update-KeyLabels
     $script:NextRefresh = [DateTime]::UtcNow
+    if ($script:RevokeArmed) { Update-CopyLinkHint ([pscustomobject]@{ State = 'pending'; Missing = $false }) }
+    else { Update-CopyLinkHint $null }
     if ($null -eq $script:Worker -and -not (Test-ServerActionBusy)) { Start-StatusWorker 'status' }
 }
 
@@ -604,14 +642,30 @@ function Complete-StatusWorker {
     Update-StatusView -Snapshot $snapshot -Action $w.Action
     $script:NextRefresh = [DateTime]::UtcNow.AddSeconds(5)
     if ($w.Action -eq 'link') {
+        $oldSaved = $script:SavedKeyFolder
         $script:Config = Get-PcagentConfig
-        $txtKeyFolder.Text = $script:Config['KEY_FOLDER']
+        $script:SavedKeyFolder = $script:Config['KEY_FOLDER']
+        # Preserve a new edit made while a background link was in flight.
+        if ((Test-PcagentSameFolder $txtKeyFolder.Text.Trim() $oldSaved) -or
+            (Test-PcagentSameFolder $txtKeyFolder.Text.Trim() $script:LinkFolder)) {
+            $txtKeyFolder.Text = $script:SavedKeyFolder
+        }
+        Update-CopyLinkHint $null
         Update-KeyLabels
+    }
+    if ($w.Action -eq 'status') {
+        $script:SavedKeyFolder = if ($data) { [string]$data.SavedFolder } else { '' }
+        if ($script:RevokeArmed) { Update-CopyLinkHint ([pscustomobject]@{ State = 'pending'; Missing = $false }) }
+        elseif ($data) { Update-CopyLinkHint $data.Link }
+        else { Update-CopyLinkHint $null }
     }
     if ($w.Action -eq 'status' -and $data -and $data.Link -and -not $script:RevokeArmed) {
         $link = $data.Link
-        Update-CopyLinkHint $link
-        if ($link.Message -ne $script:LastLinkNotice) { Set-Status $link.Message; $script:LastLinkNotice = $link.Message }
+        if ($link.Message -ne $script:LastLinkNotice) {
+            if ($link.Missing) { Set-Status '鍵未配置・同期未完了です。設定の「参照」・「保存・リンク」を確認してください' }
+            else { Set-Status $link.Message }
+            $script:LastLinkNotice = $link.Message
+        }
         if ($link.State -eq 'changed') {
             $fingerprint = "$($link.Folder)|$($link.KeyId)|$($link.Expires)"
             if ($fingerprint -ne $script:LastLinkAttempt) {
@@ -648,10 +702,13 @@ function Invoke-FirstRunIfNeeded {
         $answer = [System.Windows.Forms.MessageBox]::Show('既存の鍵フォルダが見つかりません。新しい鍵を生成しますか？ 別PCの鍵を使用する場合は「いいえ」を選択してください。','pcagent 初期設定','YesNo','Question')
         if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
         $r = Initialize-Pcagent
-        Set-Status $r.Message
         if ($r.Ok) {
+            Set-Status '初期設定が完了しました。鍵の配置・リンクを確認してください'
             Update-CopyLinkHint (Get-PcagentLinkStatus)
             [void][System.Windows.Forms.MessageBox]::Show($form, $r.Message, 'pcagent 初期設定・鍵の配置', 'OK', 'Information')
+        } else {
+            Set-Status '初期設定に失敗しました（詳細を確認）'
+            [void][System.Windows.Forms.MessageBox]::Show($form, $r.Message, 'pcagent 初期設定', 'OK', 'Warning')
         }
     }
 }
@@ -681,6 +738,7 @@ finally {
     try { Close-Toast } catch {}
     $timer.Stop()
     $timer.Dispose()
+    $statusTip.Dispose()
     if ($null -ne $script:Worker) {
         try { $script:Worker.Pipeline.Stop() } catch { }
         $script:Worker.Pipeline.Dispose()

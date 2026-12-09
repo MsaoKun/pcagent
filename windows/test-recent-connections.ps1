@@ -58,3 +58,56 @@ try {
 } finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }
+
+
+# Construct the actual GUI controls without displaying a window or running
+# startup, server actions, or the status polling timer.
+$guiRoot = $PSScriptRoot
+$guiPath = Join-Path $guiRoot 'pcagent-gui.ps1'
+$gui = [IO.File]::ReadAllText($guiPath)
+Assert-True ($gui -notmatch '\$messages\b|Add-StatusLine') 'obsolete log removed'
+$prefixEnd = $gui.IndexOf('# ================================================================ 起動')
+Assert-True ($prefixEnd -gt 0) 'GUI startup boundary'
+$prefix = $gui.Substring(0, $prefixEnd)
+$prefix = $prefix -replace '(?m)^\. \(Join-Path \$PSScriptRoot ''pcagent-common\.ps1''\)\s*$', ''
+$prefix = $prefix.Replace('$PSScriptRoot', '$guiRoot')
+$fakeFolder = Join-Path $guiRoot 'test-drive'
+function Get-PcagentConfig {
+    return @{ KEY_FOLDER=$fakeFolder; VM_KEYS_DIR=(Join-Path $guiRoot 'vm-keys'); INSTALL_DIR=$guiRoot }
+}
+function Read-KeyInfo { return @{ CREDENTIAL_ID='synthetic'; EXPIRES='2027-12-06' } }
+$form = $null
+try {
+    . ([scriptblock]::Create($prefix))
+    Assert-True ($form.AutoScroll -and $form.FormBorderStyle -eq 'Sizable') 'resize and scrolling preserved'
+    Assert-True ($form.ClientSize.Height -eq ($lblStatus.Bottom + 10) -and $form.ClientSize.Height -lt 716) 'compact initial height and bottom margin'
+    Assert-True ($lblStatus.Height -eq (2 * $lblStatus.Font.Height + 2) -and $lblStatus.AutoEllipsis) 'bounded two-line status'
+    Assert-True ($lblStatus.Top -ge $lblInstallDir.Bottom) 'status below last settings row'
+    Set-Status 'previous message'
+    Set-Status ('latest' + [Environment]::NewLine + 'detail')
+    Assert-True ($lblStatus.Text -match 'latest detail$' -and $lblStatus.Text -notmatch 'previous message|[\r\n]') 'latest status replaces prior entry'
+    $matched = [pscustomobject]@{ State='matched'; Missing=$false }
+    Update-CopyLinkHint $matched
+    Assert-True ($lblLinkState.Text -eq '') 'matched saved folder hides indicator'
+    $txtKeyFolder.Text = Join-Path $guiRoot 'other-folder'
+    Assert-True ($lblLinkState.Text -match '未保存') 'typing another folder shows indicator'
+    $txtKeyFolder.Text = $fakeFolder + '\'
+    Assert-True ($lblLinkState.Text -eq '') 'equivalent path hides indicator'
+    Update-CopyLinkHint ([pscustomobject]@{ State='warning'; Missing=$true })
+    Assert-True ($lblLinkState.Text -match '未リンク') 'unmatched periodic status shows indicator'
+    Update-CopyLinkHint $null
+    Assert-True ($lblLinkState.Text -match '確認中') 'unknown status is not treated as matched'
+    Update-CopyLinkHint $matched
+    Assert-True ($lblLinkState.Text -eq '') 'matched refresh clears indicator'
+    Show-Toast 'コピーしました'
+    Assert-True ($null -ne $script:ToastLabel -and $script:ToastTimer.Interval -eq 1800) 'copy toast preserved'
+    Close-Toast
+    Assert-True ($null -eq $script:ToastLabel -and $null -eq $script:ToastTimer) 'toast cleanup preserved'
+    Write-Host 'Compact GUI layout, link indicator, status replacement and copy toast tests passed'
+} finally {
+    if ($form) {
+        Close-Toast
+        $statusTip.Dispose()
+        $form.Dispose()
+    }
+}
