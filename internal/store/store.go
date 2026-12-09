@@ -112,6 +112,28 @@ func (s *Store) PutCredential(c proto.Credential) error {
 	return atomicWrite(s.credPath(), b)
 }
 
+// InsertCredential adds a new credential without replacing an existing ID or token.
+// Local admin writers must be serialized by their caller across processes.
+func (s *Store) InsertCredential(c proto.Credential) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cf, err := s.loadCreds()
+	if err != nil {
+		return err
+	}
+	for _, existing := range cf.Credentials {
+		if existing.CredentialID == c.CredentialID || existing.TokenHash == c.TokenHash {
+			return fmt.Errorf("credential already registered")
+		}
+	}
+	cf.Credentials = append(cf.Credentials, c)
+	b, err := json.MarshalIndent(cf, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWrite(s.credPath(), b)
+}
+
 // ListCredentials returns all credentials.
 func (s *Store) ListCredentials() ([]proto.Credential, error) {
 	s.mu.Lock()

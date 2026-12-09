@@ -149,7 +149,7 @@ func serveWithContext(ctx context.Context, args []string) error {
 
 func runAdmin(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: pcagent admin <init|add-key|list|revoke|enable|remove> ...")
+		return fmt.Errorf("usage: pcagent admin <init|add-key|link-key|list|revoke|enable|remove> ...")
 	}
 	// Pre-scan: allow global flags before the subcommand. Go's flag package
 	// stops at the first non-flag argument, so a leading "--data-dir DIR"
@@ -172,7 +172,7 @@ func runAdmin(args []string) error {
 		}
 	}
 	if i >= len(args) {
-		return fmt.Errorf("usage: pcagent admin [--data-dir DIR] <init|add-key|list|revoke|enable|remove> ...")
+		return fmt.Errorf("usage: pcagent admin [--data-dir DIR] <init|add-key|link-key|list|revoke|enable|remove> ...")
 	}
 	sub := args[i]
 	rest := append(append([]string{}, leading...), args[i+1:]...)
@@ -256,6 +256,9 @@ func runAdmin(args []string) error {
 			fmt.Println("credential removed:", id)
 		}
 		return nil
+
+	case "link-key":
+		return runLinkKey(newFS(), rest)
 
 	case "add-key":
 		fs := newFS()
