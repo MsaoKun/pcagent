@@ -215,3 +215,60 @@ func TestBrowserPreflight(t *testing.T) {
 	for _,event:=range []string{"cors_preflight_register","cors_preflight_mcp","origin_rejected","method_rejected","header_rejected","cors_mcp"}{if !strings.Contains(h.logs.String(),event){t.Fatalf("missing diagnostic %s",event)}}
 	if strings.Contains(h.logs.String(),"https://gemini.google.com.evil.invalid"){t.Fatal("untrusted origin logged verbatim")}
 }
+
+// Match the upstream Discovery documents exactly (including array order).
+// A new advertised field or narrower scope list can change client behavior
+// before DCR is attempted. These are deliberately pinned for the A/B test.
+func TestDiscoveryCompatibilityMetadata(t *testing.T) {
+	h:=newHarness(t);h.browserOrigin=geminiOrigin
+	prm:=map[string]any{
+		"resource":origin+"/mcp",
+		"authorization_servers":[]string{origin},
+		"scopes_supported":[]string{"mcp:read","mcp:write"},
+		"bearer_methods_supported":[]string{"header"},
+	}
+	as:=map[string]any{
+		"issuer":origin,
+		"authorization_endpoint":origin+"/oauth/authorize",
+		"token_endpoint":origin+"/oauth/token",
+		"registration_endpoint":origin+"/oauth/register",
+		"response_types_supported":[]string{"code"},
+		"grant_types_supported":[]string{"authorization_code","refresh_token"},
+		"code_challenge_methods_supported":[]string{"S256"},
+		"token_endpoint_auth_methods_supported":[]string{"client_secret_basic","client_secret_post","none"},
+		"scopes_supported":[]string{"mcp:read","mcp:write"},
+	}
+	for _,tc:=range []struct{path string; expected map[string]any}{
+		{"/.well-known/oauth-protected-resource",prm},
+		{"/.well-known/oauth-protected-resource/mcp",prm},
+		{"/.well-known/oauth-authorization-server",as},
+	}{
+		actual:=obj(t,h.req("GET",tc.path,"","","",200))
+		a,e:=json.Marshal(actual);if e!=nil{t.Fatal(e)}
+		b,e:=json.Marshal(tc.expected);if e!=nil{t.Fatal(e)}
+		if !bytes.Equal(a,b){t.Fatalf("Discovery differs from upstream at %s: %s",tc.path,a)}
+	}
+}
+
+func TestDCRSixGoogleRedirects(t *testing.T) {
+	h:=newHarness(t);h.browserOrigin=geminiOrigin
+	h.p.Command([]string{"open"})
+	redirects:=[]string{}
+	for _,host:=range []string{"oauth-redirect.googleusercontent.com","oauth-redirect-sandbox.googleusercontent.com","oauth-redirect-test.googleusercontent.com"}{
+		for _,path:=range []string{"/r/test","/a/test"}{redirects=append(redirects,"https://"+host+path)}
+	}
+	body:=func(uris []string)string{
+		b,e:=json.Marshal(map[string]any{"redirect_uris":uris,"token_endpoint_auth_method":"client_secret_post"})
+		if e!=nil{t.Fatal(e)};return string(b)
+	}
+	registered:=obj(t,h.req("POST","/oauth/register",body(redirects),"application/json","",201))
+	cid:=registered["client_id"].(string)
+	got:=h.p.clients[cid].Redirects
+	if strings.Join(got," ")!=strings.Join(redirects," "){t.Fatal("registered redirect URIs differ")}
+	if registered["scope"]!="mcp:read"{t.Fatal("probe grant scope changed")}
+	bad:=append([]string(nil),redirects...);bad[5]="https://other.invalid/a/test"
+	h.req("POST","/oauth/register",body(bad),"application/json","",400)
+	h.req("POST","/oauth/register",body(append(redirects,"https://oauth-redirect.googleusercontent.com/r/extra")),"application/json","",400)
+	if len(h.p.clients)!=1{t.Fatal("rejected DCR modified client store")}
+	if !strings.Contains(h.logs.String(),"invalid_client_metadata"){t.Fatal("missing invalid metadata diagnostic")}
+}

@@ -149,14 +149,17 @@ func (p *Probe) ServeHTTP(w http.ResponseWriter,r *http.Request) {
 	if p.closed{fail(w,503,"closed");return}
 	p.prune()
 	switch r.URL.Path {
+	// PR 1 compatibility experiment: match upstream Discovery metadata.
+	// Advertising mcp:write does not grant write access; the probe remains
+	// read-only and issues only mcp:read tokens. Revocation stays implemented.
 	case "/.well-known/oauth-protected-resource","/.well-known/oauth-protected-resource/mcp":
 		if r.Method!="GET"{method(w,"GET");return}
 		p.event("resource_metadata","ok","","","")
-		writeJSON(w,200,map[string]any{"resource":p.resource,"authorization_servers":[]string{p.base},"scopes_supported":[]string{scope},"bearer_methods_supported":[]string{"header"}})
+		writeJSON(w,200,map[string]any{"resource":p.resource,"authorization_servers":[]string{p.base},"scopes_supported":[]string{scope,"mcp:write"},"bearer_methods_supported":[]string{"header"}})
 	case "/.well-known/oauth-authorization-server":
 		if r.Method!="GET"{method(w,"GET");return}
 		p.event("authorization_metadata","ok","","","")
-		writeJSON(w,200,map[string]any{"issuer":p.base,"authorization_endpoint":p.base+"/oauth/authorize","token_endpoint":p.base+"/oauth/token","registration_endpoint":p.base+"/oauth/register","revocation_endpoint":p.base+"/oauth/revoke","response_types_supported":[]string{"code"},"grant_types_supported":[]string{"authorization_code","refresh_token"},"code_challenge_methods_supported":[]string{"S256"},"token_endpoint_auth_methods_supported":[]string{"client_secret_basic","client_secret_post","none"},"revocation_endpoint_auth_methods_supported":[]string{"client_secret_basic","client_secret_post","none"},"scopes_supported":[]string{scope}})
+		writeJSON(w,200,map[string]any{"issuer":p.base,"authorization_endpoint":p.base+"/oauth/authorize","token_endpoint":p.base+"/oauth/token","registration_endpoint":p.base+"/oauth/register","response_types_supported":[]string{"code"},"grant_types_supported":[]string{"authorization_code","refresh_token"},"code_challenge_methods_supported":[]string{"S256"},"token_endpoint_auth_methods_supported":[]string{"client_secret_basic","client_secret_post","none"},"scopes_supported":[]string{scope,"mcp:write"}})
 	case "/oauth/register":
 		if r.Method!="POST"{method(w,"POST");return};p.register(w,r)
 	case "/oauth/authorize":
@@ -188,7 +191,7 @@ func decode(r *http.Request,v any) bool {
 func (p *Probe) register(w http.ResponseWriter,r *http.Request) {
 	if !p.now().Before(p.openUntil) || len(p.clients)>=maxClients{p.event("register","closed_or_full","","","");fail(w,429,"registration_closed");return}
 	var req struct{ Redirects []string `json:"redirect_uris"`; Name string `json:"client_name"`; Method string `json:"token_endpoint_auth_method"`; Grants []string `json:"grant_types"`; Responses []string `json:"response_types"` }
-	if !decode(r,&req) || len(req.Redirects)==0 || len(req.Redirects)>4 || len(req.Name)>120{fail(w,400,"invalid_client_metadata");return}
+	if !decode(r,&req) || len(req.Redirects)==0 || len(req.Redirects)>6 || len(req.Name)>120{p.event("register","invalid_client_metadata","","","");fail(w,400,"invalid_client_metadata");return}
 	for _,v:=range req.Redirects{if !validRedirect(v){p.event("register","redirect_rejected","","","");fail(w,400,"invalid_redirect_uri");return}}
 	for _,g:=range req.Grants{if g!="authorization_code" && g!="refresh_token"{fail(w,400,"invalid_client_metadata");return}}
 	for _,v:=range req.Responses{if v!="code"{fail(w,400,"invalid_client_metadata");return}}
