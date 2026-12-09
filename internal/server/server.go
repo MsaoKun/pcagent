@@ -84,38 +84,32 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	var mcp *mcpprobe.Persistent
+	jobContext, cancelJobs := context.WithCancel(context.Background())
+	s := &Server{jobContext:jobContext,cancelJobs:cancelJobs,cfg:cfg,store:st,start:time.Now(),sem:make(chan struct{},cfg.MaxConcurrent)}
 	if cfg.MCPPublicURL != "" {
-		mcp, err = mcpprobe.NewPersistent(cfg.MCPPublicURL, st.Dir())
-		if err != nil { return nil, fmt.Errorf("MCP store: %w", err) }
+		s.mcp, err = mcpprobe.NewPersistentWithTools(cfg.MCPPublicURL, st.Dir(), operationTools(), s.invokeMCP)
+		if err != nil { cancelJobs();return nil, fmt.Errorf("MCP store: %w", err) }
 	}
 	n, err := st.MarkRunningJobsUnknown()
 	if err != nil {
-		if mcp != nil { mcp.Close() }
+		s.BeginShutdown()
 		return nil, err
 	}
 	if n > 0 {
 		fmt.Fprintf(os.Stderr, "[pcagent] %d unfinished job(s) marked unknown after restart; they are never auto-reexecuted\n", n)
 	}
-	jobContext, cancelJobs := context.WithCancel(context.Background())
-	return &Server{
-		jobContext: jobContext,
-		cancelJobs: cancelJobs,
-		cfg:   cfg,
-		store: st,
-		mcp: mcp,
-		start: time.Now(),
-		sem:   make(chan struct{}, cfg.MaxConcurrent),
-	}, nil
+	return s, nil
 }
 
 // BeginShutdown prevents new jobs and cancels queued and running jobs.
 func (s *Server) BeginShutdown() {
 	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
 	s.stopping = true
-	if s.mcp != nil { s.mcp.Close() }
 	s.cancelJobs()
+	s.lifecycleMu.Unlock()
+	// The OAuth transport can wait on a state transaction. Never close it
+	// while holding the job lifecycle lock.
+	if s.mcp != nil { s.mcp.Close() }
 }
 
 // WaitJobs is called only after BeginShutdown, so no further Add can race Wait.
@@ -163,12 +157,16 @@ type auditEntry struct {
 	ExitCode   int    `json:"exit_code,omitempty"`
 	ClientIP   string `json:"client_ip,omitempty"`
 	RemoteAddr string `json:"remote_addr,omitempty"`
+	GrantID string `json:"grant_id,omitempty"`
+	ClientID string `json:"client_id,omitempty"`
 }
 
 // clientAddr holds the audit-relevant view of where a request came from.
 type clientAddr struct {
 	ClientIP   string // best guess at the real client IP
 	RemoteAddr string // r.RemoteAddr verbatim (debugging)
+	GrantID string // OAuth principal, never supplied by request parameters
+	ClientID string
 }
 
 // remoteAddrIsTrustedProxy reports whether requests arriving at this address
@@ -679,11 +677,13 @@ func (s *Server) runJob(jobCtx context.Context, job proto.Job, timeout time.Dura
 	case s.sem <- struct{}{}:
 	case <-jobCtx.Done():
 		s.finishJob(job.JobID, proto.JobStatusCancelled, "", "", -1)
+		if ca.GrantID!=""{s.auditJob(job,ca,"cancelled",-1)}
 		return
 	}
 	defer func() { <-s.sem }()
 	if jobCtx.Err() != nil {
 		s.finishJob(job.JobID, proto.JobStatusCancelled, "", "", -1)
+		if ca.GrantID!=""{s.auditJob(job,ca,"cancelled",-1)}
 		return
 	}
 
@@ -718,11 +718,12 @@ func (s *Server) runJob(jobCtx context.Context, job proto.Job, timeout time.Dura
 
 	if ctx.Err() != nil {
 		s.finishJob(job.JobID, proto.JobStatusCancelled, "", "", -1)
+		if ca.GrantID!=""{s.auditJob(job,ca,"cancelled",-1)}
 		return
 	}
 	if err := cmd.Start(); err != nil {
 		s.finishJob(job.JobID, proto.JobStatusFailed, outBuf.String(), err.Error(), -1)
-		s.audit(auditEntry{JobID: job.JobID, Method: "EXEC", Path: strings.Join(job.Command, " "), Result: "start_failed", ExitCode: -1, ClientIP: ca.ClientIP, RemoteAddr: ca.RemoteAddr})
+		s.auditJob(job,ca,"start_failed",-1)
 		return
 	}
 	if err := attachToJob(cmd); err != nil {
@@ -730,7 +731,7 @@ func (s *Server) runJob(jobCtx context.Context, job proto.Job, timeout time.Dura
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		s.finishJob(job.JobID, proto.JobStatusFailed, outBuf.String(), "process containment failed: "+err.Error(), -1)
-		s.audit(auditEntry{JobID: job.JobID, Method: "EXEC", Result: "containment_failed", ExitCode: -1, ClientIP: ca.ClientIP, RemoteAddr: ca.RemoteAddr})
+		s.auditJob(job,ca,"containment_failed",-1)
 		return
 	}
 	defer detachJob(cmd)
@@ -751,7 +752,7 @@ func (s *Server) runJob(jobCtx context.Context, job proto.Job, timeout time.Dura
 			result = "cancelled"
 		}
 		s.finishJob(job.JobID, status, outBuf.String(), errBuf.String(), -1)
-		s.audit(auditEntry{JobID: job.JobID, Method: "EXEC", Path: strings.Join(job.Command, " "), Result: result, ExitCode: -1, ClientIP: ca.ClientIP, RemoteAddr: ca.RemoteAddr})
+		s.auditJob(job,ca,result,-1)
 	case err := <-done:
 		if ctx.Err() != nil {
 			killTree(cmd)
@@ -760,6 +761,7 @@ func (s *Server) runJob(jobCtx context.Context, job proto.Job, timeout time.Dura
 				status = proto.JobStatusCancelled
 			}
 			s.finishJob(job.JobID, status, outBuf.String(), errBuf.String(), -1)
+			if ca.GrantID!=""{s.auditJob(job,ca,status,-1)}
 			return
 		}
 		exit := 0
@@ -776,8 +778,15 @@ func (s *Server) runJob(jobCtx context.Context, job proto.Job, timeout time.Dura
 			status = proto.JobStatusFailed
 		}
 		s.finishJob(job.JobID, status, outBuf.String(), errBuf.String(), exit)
-		s.audit(auditEntry{JobID: job.JobID, Method: "EXEC", Path: strings.Join(job.Command, " "), Result: status, ExitCode: exit, ClientIP: ca.ClientIP, RemoteAddr: ca.RemoteAddr})
+		s.auditJob(job,ca,status,exit)
 	}
+}
+
+func (s *Server) auditJob(job proto.Job,ca clientAddr,result string,exit int){
+	path:=strings.Join(job.Command," ")
+	if result=="containment_failed"{path=""}
+	if ca.GrantID!=""{path="pc_exec"} // don't put MCP command arguments in audit
+	s.audit(auditEntry{JobID:job.JobID,Method:"EXEC",Path:path,Result:result,ExitCode:exit,ClientIP:ca.ClientIP,RemoteAddr:ca.RemoteAddr,GrantID:ca.GrantID,ClientID:ca.ClientID})
 }
 
 func (s *Server) finishJob(id, status, stdout, stderr string, exit int) {

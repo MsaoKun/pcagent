@@ -1,4 +1,5 @@
-// Package mcpprobe is an isolated, read-only interoperability experiment.
+// Package mcpprobe provides the OAuth/MCP transport shared by the isolated
+// probe and the explicitly enabled pcagent server.
 // OAuth flow adapted from kuraneko1/gemini-desktop-commander-mcp,
 // proxy/server.py at c47a6a8496ab16252b587a8db16ce51964c2d896.
 // Copyright (c) 2026 kuraneko1. MIT; see THIRD_PARTY_NOTICES.md.
@@ -41,13 +42,13 @@ var verifierPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
 var challengePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 
 type client struct { Secret digest; Method, Name, Scope string; Redirects []string; Created time.Time }
-type pending struct { ID, Client, Redirect, Challenge, Scope string; State string `json:"-"`; Expires time.Time; Decision string }
-type code struct { Client, Redirect, Challenge, Request, Scope string; Expires time.Time }
-type grant struct { Client, Scope, Resource string; Expires time.Time; Revoked bool }
+type pending struct { ID, Client, Redirect, Challenge, Scope string; State string `json:"-"`; Expires time.Time; Decision string; Operations bool `json:"operations,omitempty"` }
+type code struct { Client, Redirect, Challenge, Request, Scope string; Expires time.Time; Operations bool `json:"operations,omitempty"` }
+type grant struct { Client, Scope, Resource string; Expires time.Time; Revoked bool; Operations bool `json:"operations,omitempty"` }
 type token struct { Grant, Scope string; Expires time.Time }
 
 // All mutable state is locked. Secrets used for lookup are hashes only.
-// This experiment is intentionally ephemeral: stopping it revokes everything.
+// The standalone probe is ephemeral; Persistent supplies disk transactions.
 type Probe struct {
 	mu sync.Mutex
 	base string
@@ -62,6 +63,7 @@ type Probe struct {
 	grants map[string]grant
 	access, refresh, spent map[digest]token
 	slots chan struct{}
+	tools []Tool // immutable, only configured on the integrated server
 }
 
 func New(public string, out io.Writer) (*Probe,error) {
@@ -117,8 +119,8 @@ func (p *Probe) Command(v []string) string {
 		case "close":p.openUntil=time.Time{};p.event("enrollment","closed","","","");return "new enrollment closed"
 		case "list":
 			rows:=[]map[string]string{}
-			for _,q:=range p.pending {c:=p.clients[q.Client];rows=append(rows,map[string]string{"request_id":q.ID,"client_id":q.Client,"client_name_unverified":c.Name,"redirect_uri":q.Redirect,"scope":q.Scope,"decision":q.Decision,"expires":q.Expires.UTC().Format(time.RFC3339)})}
-			for id,g:=range p.grants {rows=append(rows,map[string]string{"grant_id":id,"client_id":g.Client,"scope":g.Scope,"revoked":fmt.Sprint(g.Revoked),"expires":g.Expires.UTC().Format(time.RFC3339)})}
+			for _,q:=range p.pending {c:=p.clients[q.Client];rows=append(rows,map[string]string{"request_id":q.ID,"client_id":q.Client,"client_name_unverified":c.Name,"redirect_uri":q.Redirect,"scope":q.Scope,"capability":capabilityLabel(q.Operations),"decision":q.Decision,"expires":q.Expires.UTC().Format(time.RFC3339)})}
+			for id,g:=range p.grants {rows=append(rows,map[string]string{"grant_id":id,"client_id":g.Client,"scope":g.Scope,"capability":capabilityLabel(g.Operations),"revoked":fmt.Sprint(g.Revoked),"expires":g.Expires.UTC().Format(time.RFC3339)})}
 			b,_:=json.Marshal(rows);return string(b)
 		}
 	}
@@ -155,14 +157,14 @@ func (p *Probe) ServeHTTP(w http.ResponseWriter,r *http.Request) {
 	if !p.browserRequest(w,r){return}
 	select {case p.slots<-struct{}{}:defer func(){<-p.slots}();default:fail(w,503,"busy");return}
 	if len(r.URL.RawQuery)>8192{fail(w,400,"invalid_request");return}
-	r.Body=http.MaxBytesReader(w,r.Body,32<<10)
+	r.Body=http.MaxBytesReader(w,r.Body,p.bodyLimit(r.URL.Path))
 	p.mu.Lock();defer p.mu.Unlock()
 	if p.closed{fail(w,503,"closed");return}
 	p.prune()
 	switch r.URL.Path {
 	// PR 1 compatibility experiment: match upstream Discovery metadata.
-	// Scope labels are negotiated and bound to consent below. The probe
-	// exposes no write tools, even when mcp:write is granted. Revocation stays implemented.
+	// Keep the live-tested Discovery contract. Consent and each tool
+	// enforce the actual scope and capability separately.
 	case "/.well-known/oauth-protected-resource","/.well-known/oauth-protected-resource/mcp":
 		if r.Method!="GET"{method(w,"GET");return}
 		p.event("resource_metadata","ok","","","")
@@ -258,7 +260,7 @@ func (p *Probe) authorize(w http.ResponseWriter,r *http.Request) {
 	if !p.now().Before(p.openUntil) || len(p.pending)>=maxPending{p.event("authorize","closed_or_full",cid,"","");fail(w,429,"registration_closed");return}
 	ticket,err:=random("wait_");if err!=nil{fail(w,500,"server_error");return}
 	id,err:=random("req_");if err!=nil{fail(w,500,"server_error");return}
-	p.pending[hash(ticket)]=pending{ID:id,Client:cid,Redirect:q.Get("redirect_uri"),State:q.Get("state"),Challenge:q.Get("code_challenge"),Scope:requested,Expires:p.now().Add(5*time.Minute)}
+	p.pending[hash(ticket)]=pending{ID:id,Client:cid,Redirect:q.Get("redirect_uri"),State:q.Get("state"),Challenge:q.Get("code_challenge"),Scope:requested,Expires:p.now().Add(5*time.Minute),Operations:len(p.tools)>0}
 	p.event("authorize","pending",cid,id,"")
 	http.Redirect(w,r,"/oauth/wait/"+ticket,http.StatusSeeOther)
 }
@@ -267,14 +269,14 @@ func (p *Probe) wait(w http.ResponseWriter,ticket string) {
 	if !ok{fail(w,410,"request_expired");return}
 	if q.Decision==""{
 		w.Header().Set("Content-Type","text/html; charset=utf-8")
-		fmt.Fprintf(w,`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="2"><title>pcagent approval</title></head><body><h1>Waiting for local approval</h1><p>Confirm this request ID in the pcagent local console:</p><p>%s</p><p>No credentials are entered on this page.</p></body></html>`,html.EscapeString(q.ID));return
+		fmt.Fprintf(w,`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="2"><title>pcagent approval</title></head><body><h1>Waiting for local approval</h1><p>Confirm this request ID in the pcagent local console:</p><p>%s</p><p>Requested scope: %s</p><p>%s</p><p>No credentials are entered on this page.</p></body></html>`,html.EscapeString(q.ID),html.EscapeString(q.Scope),html.EscapeString(capabilityLabel(q.Operations)));return
 	}
 	dest,_:=url.Parse(q.Redirect)
 	values:=dest.Query();values.Set("state",q.State)
 	if q.Decision=="deny"{values.Set("error","access_denied")}else{
 		if len(p.codes)>=maxPending{fail(w,503,"busy");return}
 		raw,err:=random("code_");if err!=nil{fail(w,500,"server_error");return}
-		p.codes[hash(raw)]=code{Client:q.Client,Redirect:q.Redirect,Challenge:q.Challenge,Request:q.ID,Scope:q.Scope,Expires:p.now().Add(2*time.Minute)}
+		p.codes[hash(raw)]=code{Client:q.Client,Redirect:q.Redirect,Challenge:q.Challenge,Request:q.ID,Scope:q.Scope,Expires:p.now().Add(2*time.Minute),Operations:q.Operations}
 		values.Set("code",raw)
 	}
 	delete(p.pending,key);dest.RawQuery=values.Encode()
@@ -317,7 +319,7 @@ func (p *Probe) tokenEndpoint(w http.ResponseWriter,r *http.Request) {
 		if !ok || !scopeSubset(issuedScope,c.Scope){p.event("token","invalid_scope",cid,c.Request,"");fail(w,400,"invalid_scope");return}
 		if len(p.grants)>=maxGrants{fail(w,503,"busy");return}
 		gid,e:=random("grant_");if e!=nil{fail(w,500,"server_error");return}
-		g:=grant{Client:cid,Scope:issuedScope,Resource:p.resource,Expires:p.now().Add(grantTTL)}
+		g:=grant{Client:cid,Scope:issuedScope,Resource:p.resource,Expires:p.now().Add(grantTTL),Operations:c.Operations}
 		at,rt,e:=p.newTokens(gid,g,issuedScope);if e!=nil{fail(w,500,"server_error");return}
 		p.grants[gid]=g;delete(p.codes,k);p.event("token","code_exchanged",cid,c.Request,gid);p.tokenResponse(w,at,rt,g,issuedScope)
 	case "refresh_token":
