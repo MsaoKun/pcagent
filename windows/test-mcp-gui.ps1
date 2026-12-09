@@ -121,6 +121,11 @@ try {
     $script:Calls = @()
     $id = 'req_' + ('a' * 43)
     $gid = 'grant_' + ('b' * 43)
+    foreach ($empty in @('[]', '[ ]', " [`r`n] ")) {
+        $script:AdminOutput = $empty
+        $rows = @(Invoke-PcagentMcpAdmin -Action list)
+        Assert-Equal $rows.Count 0 'empty JSON array is zero pipeline rows'
+    }
     $script:AdminOutput = '[{"request_id":"' + $id + '","client_name_unverified":"日本語"}]'
     $rows = @(Invoke-PcagentMcpAdmin -Action list)
     Assert-Equal $rows.Count 1 'list count'
@@ -129,6 +134,23 @@ try {
     $argsList = $script:Calls[-1].Args
     Assert-Equal ($argsList -join '|') ("admin|mcp|--data-dir|" + (Get-PcagentConfig)['DATA_DIR'] + "|--public-url|https://node.tail.ts.net|list") 'exact local command'
     Assert-Equal $script:Calls[-1].Utf8 $true 'UTF8 output'
+    $script:AdminOutput = '[{"grant_id":"' + $gid + '","revoked":"false"}]'
+    $rows = @(Invoke-PcagentMcpAdmin -Action list)
+    Assert-Equal $rows.Count 1 'single grant is one row'
+    Assert-Equal $rows[0].grant_id $gid 'single grant ID preserved'
+    $script:AdminOutput = '[{"request_id":"' + $id + '"},{"grant_id":"' + $gid + '","revoked":"false"}]'
+    $rows = @(Invoke-PcagentMcpAdmin -Action list)
+    Assert-Equal $rows.Count 2 'two objects are two rows'
+    Assert-Equal $rows[0].request_id $id 'first request ID preserved'
+    Assert-Equal $rows[1].grant_id $gid 'second grant ID preserved'
+    foreach ($badList in @('[[]]', '[null]', '[{}]', '[1]', '["text"]', '[{"grant_id":""}]',
+        ('[{"grant_id":"' + $gid + '","request_id":"' + $id + '"}]'),
+        ('[{"grant_id":["' + $gid + '"]}]'),
+        ('[{"request_id":"' + $id + '"},{}]'))) {
+        $script:AdminOutput = $badList
+        Assert-Throws { Invoke-PcagentMcpAdmin -Action list } 'invalid row fails closed'
+    }
+    $script:AdminOutput = '[]'
     foreach ($action in @('open','close')) { [void](Invoke-PcagentMcpAdmin -Action $action) }
     foreach ($action in @('approve','deny')) {
         [void](Invoke-PcagentMcpAdmin -Action $action -Id $id)

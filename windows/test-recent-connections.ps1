@@ -124,14 +124,18 @@ try {
         $script:McpTestOrigin = 'https://node.tail.ts.net'
         $script:McpTestCalls = @()
         $script:McpTestListFails = $false
+        $script:McpTestOutput = '[]'
         function Get-PcagentConfig { return @{ DATA_DIR=$mcpTestDir; MCP_ENABLED='true'; KEY_FOLDER=$fakeFolder } }
-        function Invoke-PcagentMcpAdmin {
-            param($Action,$Id,$Config,$Origin)
-            $script:McpTestCalls += $Action
-            if ($Origin -cne $script:McpTestOrigin) { throw 'wrong origin' }
-            if ($Action -eq 'list' -and $script:McpTestListFails) { throw 'synthetic store unavailable' }
-            if ($Action -eq 'list') { return @() }
-            if ($Action -eq 'open') { return 'registration open' }
+        # Exercise the real Invoke-PcagentMcpAdmin and JSON conversion.
+        # Only the native executable is mocked.
+        function Invoke-Captured {
+            param($FilePath,$ArgumentList,$TimeoutMs,[switch]$Utf8Output)
+            $action = $ArgumentList[6]
+            $script:McpTestCalls += $action
+            if ($ArgumentList[5] -cne $script:McpTestOrigin) { throw 'wrong origin' }
+            if ($action -eq 'list' -and $script:McpTestListFails) { return [pscustomobject]@{ ExitCode=1; Output=''; Error='synthetic store unavailable' } }
+            if ($action -eq 'list') { return [pscustomobject]@{ ExitCode=0; Output=$script:McpTestOutput; Error='' } }
+            if ($action -eq 'open') { return [pscustomobject]@{ ExitCode=0; Output='registration open'; Error='' } }
             throw 'unexpected action'
         }
         function Get-PcagentMcpOrigin { return $script:McpTestOrigin }
@@ -163,6 +167,22 @@ try {
         $script:McpTestListFails = $false
         Refresh-McpDialog
         Assert-True ($d.ListValid -and $d.Open.Enabled) 'successful retry restores enrollment'
+        $rid = 'req_' + ('a' * 43)
+        $gid = 'grant_' + ('b' * 43)
+        $script:McpTestOutput = '[{"request_id":"' + $rid + '","decision":"","client_id":"test","expires":"2027-01-01"}]'
+        Refresh-McpDialog
+        Assert-True ($d.ListValid -and $d.List.Items.Count -eq 1 -and $d.List.Items[0].Tag.request_id -ceq $rid) 'one pending request survives real parsing'
+        $script:McpTestOutput = '[{"request_id":"' + $rid + '"},{"grant_id":"' + $gid + '","revoked":"false"}]'
+        Refresh-McpDialog
+        Assert-True ($d.ListValid -and $d.List.Items.Count -eq 2 -and $d.List.Items[1].Tag.grant_id -ceq $gid) 'multiple real rows preserved'
+        foreach ($badList in @('[[]]','[null]','[{}]',('[{"grant_id":"' + $gid + '"},{}]'))) {
+            $script:McpTestOutput = $badList
+            Refresh-McpDialog
+            Assert-True (-not $d.ListValid -and -not $d.Open.Enabled -and $d.List.Items.Count -eq 0) 'malformed list is not a successful empty list'
+        }
+        $script:McpTestOutput = '[]'
+        Refresh-McpDialog
+        Assert-True ($d.ListValid -and $d.Open.Enabled -and $d.List.Items.Count -eq 0) 'zero rows after nonempty list'
         foreach ($state in @('stopped','off','unknown')) {
             $script:LastSnapshot.Mcp.State = $state
             $count = $script:McpTestCalls.Count
