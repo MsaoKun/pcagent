@@ -98,11 +98,15 @@ type Persistent struct {
 func persistent(public,dir string) (*Persistent,error) {
 	p,err:=New(public,io.Discard);if err!=nil{return nil,err}
 	abs,err:=filepath.Abs(dir);if err!=nil{return nil,err}
+	// Reject a link/reparse point at the chosen data directory itself.
+	// Canonicalize trusted parent directories and Windows long/short path
+	// aliases; string inequality alone does not indicate a symbolic link.
+	leaf,err:=os.Lstat(abs);if err!=nil{return nil,err}
+	if !leaf.IsDir() || leaf.Mode()&os.ModeSymlink!=0{return nil,errors.New("OAuth data directory must be a real directory")}
 	resolved,err:=filepath.EvalSymlinks(abs);if err!=nil{return nil,err}
-	if (runtime.GOOS=="windows" && !strings.EqualFold(abs,resolved)) || (runtime.GOOS!="windows" && abs!=resolved){return nil,errors.New("OAuth data directory must not be a symlink")}
-	info,err:=os.Stat(abs);if err!=nil{return nil,err}
-	if !info.IsDir() || (runtime.GOOS!="windows" && info.Mode().Perm()&0077!=0){return nil,errors.New("OAuth data directory must be private")}
-	s:=&Persistent{p:p,path:filepath.Join(abs,"oauth.json"),slots:make(chan struct{},16),browserState:map[digest]string{}}
+	info,err:=os.Stat(resolved);if err!=nil{return nil,err}
+	if !info.IsDir() || !os.SameFile(leaf,info) || (runtime.GOOS!="windows" && info.Mode().Perm()&0077!=0){return nil,errors.New("OAuth data directory must be private")}
+	s:=&Persistent{p:p,path:filepath.Join(resolved,"oauth.json"),slots:make(chan struct{},16),browserState:map[digest]string{}}
 	s.writeState=s.save
 	return s,nil
 }
