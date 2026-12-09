@@ -11,19 +11,48 @@ Gemini Task の VM のように、テイルネットに入っていない場所�
 
 - Windows PC（サーバー側）
 - Tailscale（Funnel を使う）
-- Go 1.22 以上（ビルド用。標準ライブラリのみで外部モジュール不要）
 - クライアント側の Linux / macOS / VM（`pcctl` を置く場所）
+- ビルドする場合のみ: Go 1.22 以上（標準ライブラリのみで外部モジュール不要）
+
+## リリース版を使う（ビルド不要）
+
+1. [Releases](https://github.com/MsaoKun/pcagent/releases) から `pcagent.zip` をダウンロードし、好きなフォルダに解凍する。
+2. `pcagent-gui.cmd` をダブルクリックして GUI を開く（`make-shortcuts.cmd` でショートカットも作れる）。
+3. 初回起動のとき:
+   - 既存の鍵フォルダ（`client.key` と `token` のある場所）が見つかれば、その鍵を使うか確認される。別の PC で使っている鍵をそのまま使える。
+   - 鍵が無ければ、新しい鍵を作ってよいか確認してから初期設定をする（データ作成 → 鍵の生成 → 鍵の登録、期限は当日+1年）。
+4. 画面の案内に従い、`vm-keys` フォルダの中身3点（`client.key`、`client.pub`、`token`）だけを、共有していない鍵フォルダ（例: Google Drive の専用フォルダ）へコピーする。
+5. クライアント側では、使うたびに鍵とトークンを鍵フォルダから `/tmp/pcctl/` へコピーし（ディレクトリ 700、ファイル 600）、`~/.config/pcctl/config.json` に公開 URL を書く:
+
+```json
+{"url": "https://<あなたのマシン>.ts.net"}
+```
+
+```sh
+pcctl status
+pcctl ls "C:\\Users\\you\\Documents"
+pcctl exec --cwd C:\\Users\\you -- dir
+```
+
+`key_id` は省略可（鍵ファイルから自動で導出する）。GUI の詳しい使い方は zip 内の `README.txt` を参照。
 
 ## ビルド
 
 ```sh
+# サーバーとクライアント（Windows）
 GOOS=windows GOARCH=amd64 go build -o pcagent.exe ./cmd/pcagent
-GOOS=linux   GOARCH=amd64 go build -o pcctl        ./cmd/pcctl
+GOOS=windows GOARCH=amd64 go build -o pcctl.exe   ./cmd/pcctl
+
+# クライアント（Linux）
+GOOS=linux GOARCH=amd64 go build -o pcctl ./cmd/pcctl
 
 go test ./...   # 全テスト
 ```
 
-## セットアップ
+配布 zip は `pcagent.exe` / `pcctl.exe` と `windows/` のファイル一式＋ `LICENSE` で構成される
+（CI の package-windows ジョブが同じ構成で作成・検証している）。
+
+## 手動セットアップ（CLI、GUI を使わない場合）
 
 ### 1. 鍵の生成（クライアント側）
 
@@ -32,7 +61,8 @@ go test ./...   # 全テスト
 ```
 
 `client.key`（秘密鍵、600）、`client.pub`（公開鍵）、`token`（600）が生成される。
-表示される `credential_id` を控える。
+表示される `credential_id` を控える。`token` には鍵との対応を示す署名と発行時の期限が入っている
+（期限は `--expires` で指定可、既定は1年）。
 
 ### 2. 鍵・トークンをクラウドストレージへ
 
@@ -52,6 +82,8 @@ pcagent.exe admin add-key --data-dir <install-dir>\data `
 - `--expires` は必須。自動延長なし。期限切れは再登録（この操作）が必要。
 - サーバーはトークンの**ハッシュのみ**を保管する。平文は登録処理後に破棄する。
 - 登録・失効・一覧は即時反映される（サーバーの再起動は不要）。
+- 既存の鍵ペアをそのまま登録する場合は `admin link-key --key-file <client.key> --token-file <token>` でもよい
+  （公開鍵は秘密鍵から導出する。旧形式の鍵は `--allow-legacy` と `--expires` が必要）。
 
 ### 4. サーバーを起動して Funnel で公開する
 
@@ -63,24 +95,7 @@ pcagent.exe serve --data-dir <install-dir>\data --listen 127.0.0.1:18787 --insta
 tailscale funnel --https=443 --bg 127.0.0.1:18787
 ```
 
-Windows なら `windows/pcagent-gui.cmd` の GUI から起動・停止・鍵更新ができる（下記）。
-
-### 5. クライアント側の設定
-
-`~/.config/pcctl/config.json` に公開 URL を書く：
-
-```json
-{"url": "https://<あなたのマシン>.ts.net"}
-```
-
-`key_id` は省略可（鍵ファイルから自動で導出する）。使うたびに、鍵とトークンを
-ストレージから `/tmp/pcctl/` へコピーする（ディレクトリ 700、ファイル 600）。
-
-```sh
-pcctl status
-pcctl ls "C:\Users\you\Documents"
-pcctl exec --cwd C:\Users\you -- dir
-```
+Windows なら GUI から起動・停止・鍵更新ができる（下記）。
 
 ## Windows GUI（`windows/`）
 
@@ -89,13 +104,16 @@ pcctl exec --cwd C:\Users\you -- dir
 
 - **接続情報**：URL・鍵 ID・期限・サーバー/Funnel の状態。「AIに渡す情報をコピー」で
   AI に貼れる文面（URL・鍵 ID・鍵フォルダ名・簡単な指示）をクリップボードへコピー。
-- **起動 / 停止**：サーバーと Funnel の起動・停止。起動中は「起動」が、停止中は「停止」が押せない。
+  鍵フォルダと登録が一致していないときはコピーできない。
+- **起動 / 停止**：サーバーと Funnel の起動・停止。起動のときは、鍵の認証を確認してから
+  Funnel を公開する。起動中は「起動」が、停止中は「停止」が押せない。
 - **鍵を更新**：期限を任意の日付で指定して新しい鍵を作成・登録。Drive へのコピー確認後に
-  「コピー完了・古い鍵を失効」で古い鍵を失効させる。
-- **設定**：鍵フォルダ（ストレージ側）の場所を変更できる。
-- コンソール版の鍵更新は `rotate-key.cmd`（同じ手順・同じ安全確認あり）。
-
-初回起動時は自動で初期設定が走る（データ作成 → 鍵の生成 → 鍵の登録、期限は当日+1年）。
+  「コピー完了・古い鍵を失効」で古い鍵を失効させる。途中で画面を閉じても、次回起動時に続きから再開する。
+- **保存・リンク**：鍵フォルダを指定し直すと、そのフォルダの鍵にリンクし直す
+  （古い鍵は切り替えと同時に失効し、サーバーは再起動する）。
+  フォルダの中で鍵ファイルが差し替わった場合も、起動時と定期確認で検出して自動でリンクし直す。
+  旧形式の鍵（署名のないトークン）は、自動検証できないため初回のみ「保存・リンク」での明示操作が必要。
+- **初回起動**：既存の鍵フォルダが見つかれば、勝手に新しい鍵は作らない（上記「リリース版を使う」参照）。
 
 ## セキュリティの考え方
 
