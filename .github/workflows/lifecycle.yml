@@ -36,6 +36,8 @@ jobs:
           cache: false
       - name: OAuth MCP isolated probe tests
         run: go test ./internal/mcpprobe ./internal/server -run 'TestOAuth|TestLocalApproval|TestParallelRegistration|TestBrowserPreflight|TestDiscoveryCompatibility|TestDCRSix|TestScopeNegotiation|TestPersistent|TestMCP' -count=1
+      - name: Server destination identity and client tests
+        run: go test ./internal/store ./internal/client ./internal/server -run 'TestServerID|TestDestination|TestPinnedClient' -count=1
       - name: Windows Job Object and shutdown tests
         run: go test ./internal/server -run 'TestShutdownCancelsQueuedJobs|TestWindowsJobTree' -count=1
       - name: PowerShell 5.1 parse, encoding and mock tests

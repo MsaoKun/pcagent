@@ -98,7 +98,7 @@ func (e *testEnv) call(t *testing.T, method, path string, body any, opts func(*s
 	}
 	sr := &signedReq{
 		method: method, url: e.ts.URL + path, body: blob,
-		token: e.token, keyPEM: string(e.key), keyID: e.keyID,
+		token: e.token, keyPEM: string(e.key), keyID: e.keyID, serverID:e.srv.serverID,
 	}
 	if opts != nil {
 		opts(sr)
@@ -137,6 +137,8 @@ type signedReq struct {
 	token              string
 	keyPEM             string
 	keyID              string
+	serverID string
+	legacy bool
 	tamperBody         bool
 	badSig             bool
 	oldTS              bool
@@ -213,14 +215,16 @@ func (sr *signedReq) build() *http.Request {
 	tokenHash := auth.HashToken(sr.token)
 	canon := strings.Join([]string{
 		proto.ProtocolVersion, sr.method, host, path,
-		sha256hex(sr.body), ts, nonce, tokenHash, keyID,
+		sha256hex(sr.body), ts, nonce, tokenHash, keyID, sr.serverID,
 	}, "\n")
+	if sr.legacy {canon=strings.Join([]string{"pcagent/1",sr.method,host,path,sha256hex(sr.body),ts,nonce,tokenHash,keyID},"\n")}
 	sig := auth.Sign(priv, canon)
 	if sr.badSig {
 		sig = auth.Sign(priv, canon+"tampered")
 	}
 	req.Header.Set("Authorization", "Bearer "+sr.token)
 	req.Header.Set("X-Key-Id", keyID)
+	if !sr.legacy {req.Header.Set(proto.ServerIDHeader,sr.serverID)}
 	req.Header.Set("X-Timestamp", ts)
 	req.Header.Set("X-Nonce", nonce)
 	req.Header.Set("X-Signature", sig)
@@ -248,6 +252,7 @@ func TestValidSignatureAccepted(t *testing.T) {
 	if err := json.Unmarshal(body, &st); err != nil {
 		t.Fatal(err)
 	}
+	if st.ServerID!=e.srv.serverID {t.Fatal("status missing identity")}
 	if st.Protocol != proto.ProtocolVersion {
 		t.Fatalf("bad protocol: %s", st.Protocol)
 	}
@@ -508,7 +513,7 @@ func TestJobRefetchAfterDisconnect(t *testing.T) {
 		JobID:   id,
 		Command: []string{sh(), "-c", "sleep 0.2; echo recovered"},
 	})
-	sr := &signedReq{method: "POST", url: e.ts.URL + "/v1/exec", body: reqBody, token: e.token, keyPEM: string(e.key), keyID: e.keyID}
+	sr := &signedReq{method: "POST", url: e.ts.URL + "/v1/exec", body: reqBody, token: e.token, keyPEM: string(e.key), keyID: e.keyID,serverID:e.srv.serverID}
 	tr := &http.Transport{}
 	c := &http.Client{Transport: tr}
 	resp, err := c.Do(sr.build())

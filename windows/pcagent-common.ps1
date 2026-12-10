@@ -454,6 +454,9 @@ function Get-PcagentMcpView {
         $resp = $null
         try {
             $req = [Net.WebRequest]::Create("http://$($Config['LISTEN'])/.well-known/oauth-authorization-server")
+            # Local health probe uses the expected public authority explicitly.
+            # Never rely on X-Forwarded-Host or allow a loopback exception.
+            if ($Origin) { $req.Host = ([uri]$Origin).Authority }
             $req.Method = 'GET'
             $req.Proxy = $null
             $req.AllowAutoRedirect = $false
@@ -539,6 +542,21 @@ function Get-PcagentRuntimeState {
     }
 }
 
+# Read the identity from the local installation, never from the public URL.
+# This is an identifier, not a credential. Do not create or repair it here.
+function Get-PcagentServerId {
+    param([hashtable]$Config = (Get-PcagentConfig))
+    try {
+        if (-not $Config['DATA_DIR']) { return '' }
+        $path = Join-Path $Config['DATA_DIR'] 'server-id.txt'
+        $item = Get-Item -LiteralPath $path -ErrorAction Stop
+        if ($item.PSIsContainer -or $item.Length -ne 33 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return '' }
+        $id = [IO.File]::ReadAllText($path)
+        if ($id -cmatch '\A[0-9a-f]{32}\n\z') { return $id.Substring(0,32) }
+    } catch { }
+    return ''
+}
+
 function Get-PcagentSnapshot {
     $state = Get-PcagentRuntimeState
     $connections = if ($state.Stopped) { 'サーバー停止中（接続なし）' }
@@ -550,6 +568,7 @@ function Get-PcagentSnapshot {
     return [pscustomobject]@{
         Runtime = $state; Funnel = (Get-TailscaleFunnelState)
         Url = $url; Connections = @($connections)
+        ServerId = (Get-PcagentServerId -Config $cfg)
         Mcp = (Get-PcagentMcpView -Config $cfg -Runtime $state -Origin $origin)
     }
 }
@@ -1154,7 +1173,9 @@ function Test-PcagentKeyConnection {
         $profileDir = Join-Path ([System.IO.Path]::GetTempPath()) ('pcagent-check-' + [guid]::NewGuid().ToString('N'))
         $configDir = Join-Path $profileDir '.config\pcctl'
         [void](New-Item -ItemType Directory -Path $configDir -Force -ErrorAction Stop)
-        $json = @{ url = "http://$listen"; key_id = $ExpectedKeyId } | ConvertTo-Json -Compress
+        $serverId = Get-PcagentServerId -Config $Config
+        if (-not $serverId) { return [pscustomobject]@{ Verified = $false; KeyId = ''; Message = 'ローカル Server ID を確認できません' } }
+        $json = @{ url = "http://$listen"; key_id = $ExpectedKeyId; server_id = $serverId } | ConvertTo-Json -Compress
         [System.IO.File]::WriteAllText((Join-Path $configDir 'config.json'), $json, (New-Object System.Text.UTF8Encoding($false)))
 
         $childEnv = @{
@@ -1165,8 +1186,11 @@ function Test-PcagentKeyConnection {
         }
         $r = Invoke-Captured -FilePath (Get-ExePath 'pcctl.exe') -ArgumentList @('status') -EnvironmentOverrides $childEnv
         # Never include raw process output in a verification error.
-        if ($r.ExitCode -ne 0 -or $r.Output -notmatch '(?m)^protocol:\s*pcagent/1[ \t\r]*$') {
+        if ($r.ExitCode -ne 0 -or $r.Output -notmatch '(?m)^protocol:\s*pcagent/2[ \t\r]*$') {
             return [pscustomobject]@{ Verified = $false; KeyId = ''; Message = "pcctl status による接続確認に失敗しました（exit $($r.ExitCode)）" }
+        }
+        if ($r.Output -notmatch ('(?m)^server_id:[ \t]*' + [regex]::Escape($serverId) + '[ \t\r]*$')) {
+            return [pscustomobject]@{ Verified = $false; KeyId = ''; Message = '接続先 Server ID が一致しません' }
         }
         $id = ''
         if ($r.Output -match '(?m)^key_id:[ \t]*([A-Za-z0-9]+)[ \t\r]*$') { $id = $Matches[1] }
@@ -1395,8 +1419,12 @@ function Get-HandoffText {
         if ($tail) { $folderName = $tail }
     }
 
+    $serverId = Get-PcagentServerId -Config $cfg
+    if (-not $serverId) { throw 'Server ID が未生成または不正です。先にサーバーを起動して確認してください' }
     $lines = @(
         '自宅PCに接続してください。',
+        "Server ID: $serverId",
+        "pcctl の config.json にこの PC の完全な server_id を設定してください。公開 URL の応答から自動取得・変更しないでください。",
         "URL: $url",
         "鍵ID: $($info['CREDENTIAL_ID'])（期限 $($info['EXPIRES'])）",
         "接続に必要な client.key と token は Google Drive の「$folderName」フォルダにあります。PC で鍵を更新した場合は vm-keys（VM_KEYS_DIR）の中身3点（client.key、client.pub、token）だけを Drive へコピーします。VM では Drive から /tmp/pcctl にコピーして、pcctl で接続してください。"

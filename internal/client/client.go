@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"pcagent/internal/auth"
+	"pcagent/internal/proto"
 )
 
 // DefaultKeyFile / DefaultTokenFile follow the spec's tmp-based workflow.
@@ -32,6 +33,7 @@ var ErrNoKey = errors.New("key file not found: copy it from Google Drive to /tmp
 type Config struct {
 	URL   string `json:"url"`
 	KeyID string `json:"key_id"`
+	ServerID string `json:"server_id"`
 }
 
 // LoadConfig reads the config file. URL is required; key_id is optional —
@@ -49,6 +51,9 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if strings.TrimSpace(c.URL) == "" {
 		return nil, errors.New("config: url is required")
+	}
+	if !proto.ValidServerID(c.ServerID) {
+		return nil, errors.New("config: server_id must be the full 32-character lowercase hex ID copied from the intended PC locally; no automatic remote enrollment")
 	}
 	return &c, nil
 }
@@ -184,6 +189,7 @@ func (c *Client) Get(path string) (int, []byte, error) {
 }
 
 func (c *Client) send(method, path string, body []byte, get bool) (int, []byte, error) {
+	if !proto.ValidServerID(c.Cfg.ServerID){return 0,nil,errors.New("missing or invalid pinned server_id")}
 	if body == nil {
 		body = []byte("{}")
 	}
@@ -217,11 +223,12 @@ func (c *Client) send(method, path string, body []byte, get bool) (int, []byte, 
 		return 0, nil, err2
 	}
 
-	canon := auth.Canonical(method, hostOf(c.Cfg.URL), path, canonBody, ts, nonce, c.Auth.Token, keyID)
+	canon := auth.Canonical(method, hostOf(c.Cfg.URL), path, canonBody, ts, nonce, c.Auth.Token, keyID, c.Cfg.ServerID)
 	sig := auth.Sign(c.Auth.Key, canon)
 
 	req.Header.Set("Authorization", "Bearer "+c.Auth.Token)
 	req.Header.Set("X-Key-Id", keyID)
+	req.Header.Set(proto.ServerIDHeader,c.Cfg.ServerID)
 	req.Header.Set("X-Timestamp", ts)
 	req.Header.Set("X-Nonce", nonce)
 	req.Header.Set("X-Signature", sig)
@@ -234,6 +241,10 @@ func (c *Client) send(method, path string, body []byte, get bool) (int, []byte, 
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode>=200 && resp.StatusCode<300 {
+		ids:=resp.Header.Values(proto.ServerIDHeader)
+		if len(ids)!=1 || ids[0]!=c.Cfg.ServerID{return 0,nil,errors.New("response server_id mismatch; verify the destination locally")}
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return resp.StatusCode, nil, err

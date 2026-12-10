@@ -2,7 +2,18 @@
 package proto
 
 // ProtocolVersion is the first line of the canonical signing string.
-const ProtocolVersion = "pcagent/1"
+const ProtocolVersion = "pcagent/2"
+
+// ServerIDHeader carries the pinned destination in requests and the verified
+// local identity in authenticated responses. It is not a secret.
+const ServerIDHeader = "X-Server-Id"
+
+// ValidServerID accepts only canonical 128-bit random IDs (lowercase hex).
+func ValidServerID(id string) bool {
+	if len(id)!=32{return false}
+	for _,c:=range id{if !((c>='0' && c<='9') || (c>='a' && c<='f')){return false}}
+	return true
+}
 
 // Credential is a registered authentication unit.
 // The server stores only TokenHash, never the plaintext token.
@@ -50,6 +61,7 @@ type CancelRequest struct{}
 
 type StatusResponse struct {
 	Protocol      string `json:"protocol"`
+	ServerID string `json:"server_id"`
 	UptimeSeconds int64  `json:"uptime_seconds"`
 	ActiveJobs    int    `json:"active_jobs"`
 	MaxJobs       int    `json:"max_jobs"`

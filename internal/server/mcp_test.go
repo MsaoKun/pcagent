@@ -35,14 +35,14 @@ func TestMCPOptInRoutesAndAuthIsolation(t *testing.T){
 	s,err:=New(Config{DataDir:dir,MCPPublicURL:"https://example.invalid"});if err!=nil{t.Fatal(err)}
 	defer s.BeginShutdown()
 	handler:=s.Handler()
-	w:=httptest.NewRecorder();handler.ServeHTTP(w,httptest.NewRequest("GET","/.well-known/oauth-authorization-server",nil));if w.Code!=200{t.Fatal("discovery not mounted")}
+	w:=httptest.NewRecorder();handler.ServeHTTP(w,httptest.NewRequest("GET","https://example.invalid/.well-known/oauth-authorization-server",nil));if w.Code!=200{t.Fatal("discovery not mounted")}
 	for _,p:=range []string{"/mcp","/v1/status","/v1/exec"}{
-		r:=httptest.NewRequest("POST",p,strings.NewReader("{}"));r.Header.Set("Authorization","Bearer not-a-valid-token");r.Header.Set("Content-Type","application/json")
+		r:=httptest.NewRequest("POST","https://example.invalid"+p,strings.NewReader("{}"));r.Header.Set("Authorization","Bearer not-a-valid-token");r.Header.Set("Content-Type","application/json")
 		w=httptest.NewRecorder();handler.ServeHTTP(w,r);if w.Code!=401{t.Fatalf("unauthenticated %s: %d",p,w.Code)}
 	}
-	for _,p:=range []string{"/admin/mcp","/oauth/approve","/oauth/admin"}{w=httptest.NewRecorder();handler.ServeHTTP(w,httptest.NewRequest("POST",p,nil));if w.Code!=404{t.Fatal("public admin route")}}
+	for _,p:=range []string{"/admin/mcp","/oauth/approve","/oauth/admin"}{w=httptest.NewRecorder();handler.ServeHTTP(w,httptest.NewRequest("POST","https://example.invalid"+p,nil));if w.Code!=404{t.Fatal("public admin route")}}
 	s.BeginShutdown()
-	w=httptest.NewRecorder();handler.ServeHTTP(w,httptest.NewRequest("POST","/mcp",nil));if w.Code!=503{t.Fatal("MCP accepted request during shutdown")}
+	w=httptest.NewRecorder();handler.ServeHTTP(w,httptest.NewRequest("POST","https://example.invalid/mcp",nil));if w.Code!=503{t.Fatal("MCP accepted request during shutdown")}
 }
 
 
@@ -57,7 +57,7 @@ type mcpHarness struct {
 
 func (h mcpHarness) request(method,path,body,kind,token string,status int)*httptest.ResponseRecorder{
 	h.t.Helper()
-	r:=httptest.NewRequest(method,path,strings.NewReader(body))
+	r:=httptest.NewRequest(method,path,strings.NewReader(body));r.Host="example.invalid"
 	if kind!=""{r.Header.Set("Content-Type",kind)}
 	if token!=""{r.Header.Set("Authorization","Bearer "+token)}
 	r.Header.Set("Origin","https://gemini.google.com")
@@ -201,7 +201,7 @@ func TestMCPOperationIntegration(t *testing.T){
 	if e=s.Store().PutCredential(cred);e!=nil{t.Fatal(e)}
 	rest:=func(method,path string,body any,token string,status int)[]byte{
 		t.Helper()
-		req:=(&signedReq{method:method,url:"http://example.invalid"+path,body:jsonBytes(t,body),token:token,keyPEM:auth.FormatPrivateKey(priv),keyID:legacyID}).build()
+		req:=(&signedReq{method:method,url:"http://example.invalid"+path,body:jsonBytes(t,body),token:token,keyPEM:auth.FormatPrivateKey(priv),keyID:legacyID,serverID:s.serverID}).build()
 		w:=httptest.NewRecorder();h.handler.ServeHTTP(w,req)
 		if w.Code!=status{t.Fatalf("REST %s: got %d want %d",path,w.Code,status)};return w.Body.Bytes()
 	}

@@ -1,4 +1,4 @@
-# pcagent / pcctl 仕様書 v1
+# pcagent / pcctl 仕様書（v1 API / pcagent/2 署名）
 
 目的: Gemini Task の VM から自宅 Windows PC を HTTPS 経由で操作する。経路は Tailscale Funnel。
 決定経緯: GPT 相談スレッド https://chatgpt.com/c/6b143f58-f58c-83e8-9902-dccdaefadc38 （最終設計レビュー 2026-12-06）。
@@ -14,12 +14,12 @@
 
 - クライアントは秘密鍵ファイルで各リクエストに署名する。秘密鍵そのものは通信に流さない。
 - 署名対象（canonical string、改行区切りで連結）:
-  `pcagent/1`（プロトコルバージョン）/ HTTP メソッド / ホスト名 / パス /
+  `pcagent/2`（署名プロトコルバージョン）/ HTTP メソッド / ホスト名 / パス /
   リクエスト本文の SHA-256（hex）/ タイムスタンプ（Unix 秒）/ Nonce（ランダム）/
-  トークンの SHA-256（hex）/ 鍵 ID
-- ヘッダー: `Authorization: Bearer <token>`、`X-Key-Id`、`X-Timestamp`、`X-Nonce`、`X-Signature`（base64）。
+  トークンの SHA-256（hex）/ 鍵 ID / 宛先 Server ID
+- ヘッダー: `Authorization: Bearer <token>`、`X-Key-Id`、`X-Server-Id`、`X-Timestamp`、`X-Nonce`、`X-Signature`（base64）。
 - クエリパラメータは禁止。操作の引数はすべて JSON 本文に入れる。
-- サーバー側の検証順序: リクエストサイズ・レート制限 → トークンのハッシュ照合 → 鍵 ID と登録済み公開鍵の紐付け → 鍵の有効期限・有効フラグ → タイムスタンプ ±60 秒 → Nonce の重複確認（SQLite に 5 分保持、原子的に使用済み登録）→ 本文ハッシュと署名の検証。
+- サーバー側の検証順序: リクエストサイズ・必要ヘッダー・宛先 Server ID 完全一致 → トークンのハッシュ照合 → 鍵 ID と登録済み公開鍵の紐付け → 鍵の有効期限・有効フラグ → タイムスタンプ ±60 秒 → Nonce の重複確認（SQLite に 5 分保持、原子的に使用済み登録）→ 本文ハッシュと署名の検証。
 - クライアントは HTTP リダイレクトを自動追従しないこと。
 - 認証情報の単位（credential）: `{credential_id, public_key, token_hash, created_at, expires_at, enabled}`。
   トークンは暗号学的に安全な乱数で生成し、サーバー側は原文ではなくハッシュだけを保管する。
@@ -77,13 +77,13 @@
 
 ## pcctl（クライアント）の仕様
 
-- 設定ファイル `~/.config/pcctl/config.json`（接続先 URL、鍵 ID）。
+- 設定ファイル `~/.config/pcctl/config.json`（接続先 URL、必須の完全な Server ID、任意の鍵 ID）。Server ID は対象 PC のローカルファイルから取得して固定し、ネットワーク応答から自動学習しない。
 - 鍵の場所: 環境変数 `PCCTL_KEY_FILE`、既定 `/tmp/pcctl/client.key`。
   トークンの場所: 環境変数 `PCCTL_TOKEN_FILE`、既定 `/tmp/pcctl/token`。
 - コマンド: `status` / `ls <path>` / `read <path>` / `write <path>`（標準入力またはファイルから）/
   `exec --cwd <dir> -- <command...>` / `jobs` / `job <id>` / `cancel <id>`。
 - 一時的な失敗（アイドル後の接続切断など）には 1 回だけリトライする。リトライ時は新しい Nonce を使い、ジョブ ID は維持する。
-- サーバーからの応答は検証しない（v1）。ただし接続先 URL は設定ファイルのものだけを使い、リダイレクト先へ認証情報を送らない。
+- 成功応答の X-Server-Id と status の server_id / protocol を照合する（応答に別途暗号署名は付けない）。ただし接続先 URL は設定ファイルのものだけを使い、リダイレクト先へ認証情報を送らない。
 
 ## 受け入れテスト（実装者が実行すること）
 

@@ -22,10 +22,11 @@
      別の PC の鍵を使う場合は、鍵フォルダを指定して「保存・リンク」してください。
   4. 画面の手順に従い、vm-keys フォルダの中身3点（client.key、client.pub、token）だけを
      Google Drive の鍵フォルダ（例: G:\マイドライブ\pcagent-keys）へコピー。
-  5. 接続する側で /tmp/pcctl にコピーして pcctl で接続。
+  5. PC のサーバーを起動し、GUI の「AIに渡す情報をコピー」から完全な Server ID を確認します。
+     接続する側で既存の鍵を /tmp/pcctl にコピーし、config.json に URL と server_id（32桁の小文字16進）を設定します。
 
 日常の操作（GUI）
-  ・「AIに渡す情報をコピー」… URL・鍵ID・Drive フォルダ名をまとめた文を
+  ・「AIに渡す情報をコピー」… URL・Server ID・鍵ID・Drive フォルダ名をまとめた文を
     クリップボードにコピー。そのまま AI に貼れます。
   ・「起動」「停止」… pcagent.exe と Tailscale Funnel の起動・停止。
   ・「最近の接続」… 直近5分の認証済みリクエストを IP ごとに集計し、最終時刻順に最大5件表示。
@@ -54,6 +55,9 @@
     FUNNEL_URL   公開 URL（空なら Tailscale のマシン名から自動生成）
 
 既存環境の更新
+  ・署名が pcagent/2 に変わります。pcagent と pcctl と GUI を同時に更新し、対象PCのローカル data/server-id.txt の完全な ID を各クライアントの config.json の server_id に設定してください。
+    旧署名は拒否されます。公開URLからIDを自動取得・更新しないでください。既存の鍵・Grantは維持されます。
+  ・Server ID はウィンドウタイトルに先頭12桁を表示します。data/server-id.txt は同じPCの更新時に保持し、別PCへ複製しないでください。
   ・停止してから本体とスクリプトを更新してください。既存 pcagent-settings.txt、data、keys、vm-keys、Drive の鍵は上書き・削除しません。
     ZIP 内の設定ファイルは新規インストール用です。
   ・既存の key-info.txt と Drive の鍵はそのまま使えます。VM_KEYS_DIR が未設定の旧設定も読み込めます。
