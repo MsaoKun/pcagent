@@ -586,6 +586,10 @@ function Request-ServerAction {
 function Update-StatusView {
     param($Snapshot, [string]$Action = 'status')
     $script:LastSnapshot = $Snapshot
+    $form.Text = 'pcagent'
+    if ($Snapshot -and $Snapshot.ServerId -cmatch '^[0-9a-f]{32}$') {
+        $form.Text = 'pcagent — ID: ' + $Snapshot.ServerId.Substring(0,12)
+    }
     Update-McpIndicator
     if ($null -eq $Snapshot) {
         $lblServer.Text = '不明（状態取得失敗）'
