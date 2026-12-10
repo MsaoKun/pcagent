@@ -62,7 +62,7 @@ Usage:
   pcctl job <id>
   pcctl cancel <id>
 
-Config: ~/.config/pcctl/config.json  {"url":"http://127.0.0.1:18787"} (key_id optional; if omitted, it is derived from the key file)
+Config: ~/.config/pcctl/config.json  {"url":"http://127.0.0.1:18787","server_id":"<full ID copied locally from the PC>"} (key_id optional)
 Key:    $PCCTL_KEY_FILE or /tmp/pcctl/client.key   (must be 600)
 Token:  $PCCTL_TOKEN_FILE or /tmp/pcctl/token      (must be 600)
 `)
@@ -178,7 +178,9 @@ func cmdStatus(c *client.Client) error {
 		return client.DecodeError(code, body)
 	}
 	var st proto.StatusResponse
-	json.Unmarshal(body, &st)
+	if err:=json.Unmarshal(body,&st);err!=nil{return err}
+	if st.Protocol!=proto.ProtocolVersion || st.ServerID!=c.Cfg.ServerID{return fmt.Errorf("status identity/protocol mismatch")}
+	fmt.Printf("server_id: %s\n",st.ServerID)
 	fmt.Printf("protocol:  %s\n", st.Protocol)
 	fmt.Printf("key_id:    %s\n", auth.CredentialID(c.Auth.Key.Public().(ed25519.PublicKey)))
 	fmt.Printf("uptime:    %ds\n", st.UptimeSeconds)
@@ -449,7 +451,7 @@ func cmdGenKey(args []string) error {
 		fmt.Printf("# public key (register with: pcagent admin add-key):\n%s\n", pubB64)
 		fmt.Printf("# token (keep secret; store in Google Drive next to the key):\n%s\n", token)
 		fmt.Printf("# credential_id after registration: %s\n", credID)
-		fmt.Printf("# config.json: {\"url\":\"https://<funnel-url>\"} (key_id optional; derived from the key file when omitted)\n")
+		fmt.Printf("# config.json: {\"url\":\"https://<funnel-url>\",\"server_id\":\"<full ID from intended PC>\"} (key_id optional)\n")
 		return nil
 	}
 	if err := os.MkdirAll(*outDir, 0o700); err != nil {

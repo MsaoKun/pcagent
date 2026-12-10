@@ -84,7 +84,7 @@ func (s *Server) invokeMCP(source *http.Request,call mcpprobe.Invocation)mcpprob
 	for _,op:=range operations(){
 		if op.tool.Name!=call.Name{continue}
 		ca:=clientAddrFor(source);ca.GrantID=call.GrantID;ca.ClientID=call.ClientID
-		entry:=auditEntry{Method:"MCP",Path:op.tool.Name,GrantID:call.GrantID,ClientID:call.ClientID,ClientIP:ca.ClientIP,RemoteAddr:ca.RemoteAddr}
+		entry:=auditEntry{Method:"MCP",Path:op.tool.Name,GrantID:call.GrantID,ClientID:call.ClientID,ClientIP:ca.ClientIP,RemoteAddr:ca.RemoteAddr,Host:ca.Host}
 		args,err:=validateArgs(op.tool,call.Arguments)
 		if err!=nil{entry.Result="reject:invalid_arguments";s.audit(entry);return mcpprobe.Result{Text:err.Error(),IsError:true}}
 		if v,ok:=args["job_id"];ok{

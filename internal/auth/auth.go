@@ -1,4 +1,4 @@
-// Package auth implements the pcagent/1 request signing scheme:
+// Package auth implements the pcagent/2 request signing scheme:
 // Ed25519 signature over a canonical string, bearer token hashed with SHA-256,
 // timestamp window, nonce replay protection, key expiry enforcement.
 package auth
@@ -27,8 +27,8 @@ const TimestampWindow = 60
 const NonceTTL = 5 * time.Minute
 
 // Canonical builds the string that is signed.
-// Lines: protocol / method / host / path / sha256(body) / timestamp / nonce / sha256(token) / key-id
-func Canonical(method, host, path string, body []byte, timestamp, nonce, token, keyID string) string {
+// Lines: protocol / method / host / path / sha256(body) / timestamp / nonce / sha256(token) / key-id / destination-server-id
+func Canonical(method, host, path string, body []byte, timestamp, nonce, token, keyID, serverID string) string {
 	th := sha256.Sum256([]byte(token))
 	bh := sha256.Sum256(body)
 	return strings.Join([]string{
@@ -41,6 +41,7 @@ func Canonical(method, host, path string, body []byte, timestamp, nonce, token, 
 		nonce,
 		hex.EncodeToString(th[:]),
 		keyID,
+		serverID,
 	}, "\n")
 }
 

@@ -56,6 +56,7 @@ type Config struct {
 type Server struct {
 	cfg      Config
 	store    *store.Store
+	serverID string
 	mcp *mcpprobe.Persistent
 	start    time.Time
 	sem      chan struct{}
@@ -84,8 +85,10 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	serverID,err:=st.ServerID()
+	if err!=nil{return nil,fmt.Errorf("server identity: %w",err)}
 	jobContext, cancelJobs := context.WithCancel(context.Background())
-	s := &Server{jobContext:jobContext,cancelJobs:cancelJobs,cfg:cfg,store:st,start:time.Now(),sem:make(chan struct{},cfg.MaxConcurrent)}
+	s := &Server{serverID:serverID,jobContext:jobContext,cancelJobs:cancelJobs,cfg:cfg,store:st,start:time.Now(),sem:make(chan struct{},cfg.MaxConcurrent)}
 	if cfg.MCPPublicURL != "" {
 		s.mcp, err = mcpprobe.NewPersistentWithTools(cfg.MCPPublicURL, st.Dir(), operationTools(), s.invokeMCP)
 		if err != nil { cancelJobs();return nil, fmt.Errorf("MCP store: %w", err) }
@@ -142,6 +145,7 @@ func (s *Server) Handler() http.Handler {
 	if s.mcp != nil {
 		for _, path := range []string{"/mcp", "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server", "/oauth/register", "/oauth/authorize", "/oauth/token", "/oauth/revoke", "/oauth/wait/"} { mux.Handle(path, s.mcp) }
 	}
+	if s.mcp!=nil{return s.guardMCPHost(mux)}
 	return mux
 }
 
@@ -159,6 +163,9 @@ type auditEntry struct {
 	RemoteAddr string `json:"remote_addr,omitempty"`
 	GrantID string `json:"grant_id,omitempty"`
 	ClientID string `json:"client_id,omitempty"`
+	Host string `json:"host,omitempty"`
+	ServerID string `json:"server_id,omitempty"`
+	TargetServerID string `json:"target_server_id,omitempty"`
 }
 
 // clientAddr holds the audit-relevant view of where a request came from.
@@ -167,6 +174,7 @@ type clientAddr struct {
 	RemoteAddr string // r.RemoteAddr verbatim (debugging)
 	GrantID string // OAuth principal, never supplied by request parameters
 	ClientID string
+	Host string
 }
 
 // remoteAddrIsTrustedProxy reports whether requests arriving at this address
@@ -203,7 +211,7 @@ func clientAddrFor(r *http.Request) clientAddr {
 	if err != nil {
 		remoteHost = r.RemoteAddr
 	}
-	ca := clientAddr{ClientIP: remoteHost, RemoteAddr: r.RemoteAddr}
+	ca := clientAddr{ClientIP: remoteHost, RemoteAddr: r.RemoteAddr, Host:r.Host}
 	if !remoteAddrIsTrustedProxy(r.RemoteAddr) {
 		return ca
 	}
@@ -220,6 +228,7 @@ func clientAddrFor(r *http.Request) clientAddr {
 
 func (s *Server) audit(e auditEntry) {
 	e.Time = time.Now().Format(time.RFC3339)
+	e.ServerID=s.serverID
 	blob, _ := json.Marshal(e)
 	f, err := os.OpenFile(filepath.Join(s.cfg.DataDir, "audit.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -243,6 +252,9 @@ func (s *Server) wrap(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		keyID := r.Header.Get("X-Key-Id")
+		target:=r.Header.Get(proto.ServerIDHeader)
+		auditTarget:=""
+		if proto.ValidServerID(target){auditTarget=target}
 		// Compute the client IP once per request and carry it in the context so
 		// every audit call (reject, accepted, and async job audits) records it.
 		ca := clientAddrFor(r)
@@ -250,7 +262,7 @@ func (s *Server) wrap(next http.HandlerFunc) http.HandlerFunc {
 		reject := func(code int, msg, kind string, audited bool) {
 			s.writeErr(w, r, code, msg, kind)
 			if audited {
-				s.audit(auditEntry{KeyID: keyID, Method: r.Method, Path: r.URL.Path, Result: "reject:" + kind, ClientIP: ca.ClientIP, RemoteAddr: ca.RemoteAddr})
+				s.audit(auditEntry{KeyID: keyID, Method: r.Method, Path: r.URL.Path, Result: "reject:" + kind, ClientIP: ca.ClientIP, RemoteAddr: ca.RemoteAddr,Host:ca.Host,TargetServerID:auditTarget})
 			}
 		}
 
@@ -281,6 +293,15 @@ func (s *Server) wrap(next http.HandlerFunc) http.HandlerFunc {
 		if token == "" || keyID == "" || ts == "" || nonce == "" || sig == "" {
 			reject(http.StatusUnauthorized, "missing auth headers", "missing_auth", false)
 			return
+		}
+
+		// Reject legacy or ambiguous destination headers before consuming a
+		// nonce or admitting an operation. Never learn a destination remotely.
+		if len(r.Header.Values(proto.ServerIDHeader))!=1 || !proto.ValidServerID(target){
+			reject(http.StatusUnauthorized,"missing or invalid destination server ID","invalid_server_id",true);return
+		}
+		if target!=s.serverID{
+			reject(http.StatusUnauthorized,"destination server ID mismatch","server_id_mismatch",true);return
 		}
 
 		// 2. Token hash must match a registered credential (server stores hashes only).
@@ -335,13 +356,14 @@ func (s *Server) wrap(next http.HandlerFunc) http.HandlerFunc {
 		}
 
 		// 6. Signature over canonical string (includes body SHA-256).
-		canon := auth.Canonical(r.Method, r.Host, r.URL.Path, body, ts, nonce, token, cred.CredentialID)
+		canon := auth.Canonical(r.Method, r.Host, r.URL.Path, body, ts, nonce, token, cred.CredentialID,target)
 		if !auth.Verify(pub, canon, sig) {
 			reject(http.StatusUnauthorized, "bad signature", "bad_signature", true)
 			return
 		}
 
-		s.audit(auditEntry{KeyID: keyID, Method: r.Method, Path: r.URL.Path, ClientIP: ca.ClientIP, RemoteAddr: ca.RemoteAddr})
+		s.audit(auditEntry{KeyID: keyID, Method: r.Method, Path: r.URL.Path, ClientIP: ca.ClientIP, RemoteAddr: ca.RemoteAddr,Host:ca.Host,TargetServerID:auditTarget})
+		w.Header().Set(proto.ServerIDHeader,s.serverID)
 		// Hand the (verified) body to the handler: the pipeline already read it.
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		next(w, r)
@@ -384,6 +406,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	s.activeMu.Unlock()
 	writeJSON(w, http.StatusOK, proto.StatusResponse{
 		Protocol:      proto.ProtocolVersion,
+		ServerID: s.serverID,
 		UptimeSeconds: int64(time.Since(s.start).Seconds()),
 		ActiveJobs:    active,
 		MaxJobs:       s.cfg.MaxConcurrent,
@@ -786,7 +809,7 @@ func (s *Server) auditJob(job proto.Job,ca clientAddr,result string,exit int){
 	path:=strings.Join(job.Command," ")
 	if result=="containment_failed"{path=""}
 	if ca.GrantID!=""{path="pc_exec"} // don't put MCP command arguments in audit
-	s.audit(auditEntry{JobID:job.JobID,Method:"EXEC",Path:path,Result:result,ExitCode:exit,ClientIP:ca.ClientIP,RemoteAddr:ca.RemoteAddr,GrantID:ca.GrantID,ClientID:ca.ClientID})
+	s.audit(auditEntry{JobID:job.JobID,Method:"EXEC",Path:path,Result:result,ExitCode:exit,ClientIP:ca.ClientIP,RemoteAddr:ca.RemoteAddr,GrantID:ca.GrantID,ClientID:ca.ClientID,Host:ca.Host})
 }
 
 func (s *Server) finishJob(id, status, stdout, stderr string, exit int) {
