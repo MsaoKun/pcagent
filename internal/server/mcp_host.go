@@ -13,7 +13,13 @@ import (
 func sameHTTPSAuthority(actual,expected string)bool{
 	if actual=="" || expected==""{return false}
 	if strings.EqualFold(actual,expected){return true}
-	return strings.EqualFold(strings.TrimSuffix(strings.ToLower(actual),":443"),strings.TrimSuffix(strings.ToLower(expected),":443"))
+	u,err:=url.Parse("https://"+expected)
+	if err!=nil || u.Host!=expected{return false}
+	switch u.Port(){
+	case "":return strings.EqualFold(actual,expected+":443")
+	case "443":return strings.EqualFold(actual,strings.TrimSuffix(expected,":443"))
+	default:return false
+	}
 }
 func (s *Server) guardMCPHost(next http.Handler) http.Handler{
 	u,_:=url.Parse(s.cfg.MCPPublicURL) // already validated by NewPersistent
