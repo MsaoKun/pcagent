@@ -218,7 +218,7 @@ func (g *devinFileGuard) write(path string, content []byte, mkdir bool) error {
 	}
 	// Validate the original handle but do not truncate it. The replacement
 	// is fully staged and flushed in the very same, already opened directory.
-	f, err := r.OpenFile(name, os.O_RDONLY|devinNonblock, 0)
+	f, err := r.OpenFile(name, os.O_RDWR|devinNonblock, 0)
 	var old os.FileInfo
 	if err == nil {
 		err = g.check(f, false)
@@ -260,7 +260,7 @@ func (g *devinFileGuard) write(path string, content []byte, mkdir bool) error {
 	// Refuse a destination changed since the initial inspection rather
 	// than silently replacing a different file.
 	if old != nil {
-		f, err = r.OpenFile(name, os.O_RDONLY|devinNonblock, 0)
+		f, err = r.OpenFile(name, os.O_RDWR|devinNonblock, 0)
 		if err != nil {
 			return err
 		}

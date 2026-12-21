@@ -137,6 +137,25 @@ func TestMCPDevinFilesDedicated(t *testing.T) {
 		h.call(token, "pc_read", map[string]any{"path": alias}, true)
 		h.call(token, "pc_write", map[string]any{"path": alias, "content": "not allowed"}, true)
 	})
+	t.Run("denied_overwrite_does_not_replace_file", func(t *testing.T) {
+		dest := filepath.Join(work, "read-only.txt")
+		if err := os.WriteFile(dest, []byte("unchanged"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dest, 0400); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(dest, 0600)
+		if f, e := os.OpenFile(dest, os.O_RDWR, 0); e == nil {
+			f.Close()
+			t.Skip("test principal can write a read-only file")
+		}
+		h.call(token, "pc_write", map[string]any{"path": dest, "content": "unexpected"}, true)
+		got, err := os.ReadFile(dest)
+		if err != nil || string(got) != "unchanged" {
+			t.Fatal("existing readonly file was replaced")
+		}
+	})
 	check, err := os.ReadFile(protected)
 	if err != nil || string(check) != "protected disposable fixture" {
 		t.Fatal("the other installation's protected file did not remain intact")

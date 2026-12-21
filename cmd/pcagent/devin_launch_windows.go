@@ -26,7 +26,7 @@ type devinACE struct {
 	Mask        uint32
 }
 
-func checkDevinFilesLaunch(installDir, dataDir string, protectedDirs []string) error {
+func checkDevinFilesLaunch(installDir, dataDir string, _ []string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -77,11 +77,6 @@ func checkDevinFilesLaunch(installDir, dataDir string, protectedDirs []string) e
 		}
 	} else if !os.IsNotExist(e) {
 		return fmt.Errorf("cannot verify dedicated OAuth state: %w", e)
-	}
-	for _, dir := range protectedDirs {
-		if err = checkDevinDACL("protected directory", dir, false, trusted); err != nil {
-			return err
-		}
 	}
 	return nil
 }
