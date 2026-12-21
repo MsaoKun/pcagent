@@ -28,6 +28,7 @@ const (
 	scope = "mcp:read"
 	writeScope = "mcp:write"
 	allScopes = scope + " " + writeScope
+	devinCallback = "https://api.devin.ai/mcp/oauth/callback"
 	protocol = "2025-11-25"
 	maxClients = 64
 	maxPending = 32
@@ -41,7 +42,7 @@ const (
 var verifierPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
 var challengePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 
-type client struct { Secret digest; Method, Name, Scope string; Redirects []string; Created time.Time }
+type client struct { Secret digest; Method, Name, Scope string; Redirects []string; Created time.Time; DevinFiles bool `json:"devin_files,omitempty"` }
 type pending struct { ID, Client, Redirect, Challenge, Scope string; State string `json:"-"`; Expires time.Time; Decision string; Operations bool `json:"operations,omitempty"` }
 type code struct { Client, Redirect, Challenge, Request, Scope string; Expires time.Time; Operations bool `json:"operations,omitempty"` }
 type grant struct { Client, Scope, Resource string; Expires time.Time; Revoked bool; Operations bool `json:"operations,omitempty"` }
@@ -64,6 +65,9 @@ type Probe struct {
 	access, refresh, spent map[digest]token
 	slots chan struct{}
 	tools []Tool // immutable, only configured on the integrated server
+	devinProbe bool // immutable; the exact Devin callback may only enroll for check_connection
+	devinFilesOnly bool // immutable; only clients provisioned by the local operator
+	devinFilesStore bool // persisted mode validated against the serving configuration
 }
 
 func New(public string, out io.Writer) (*Probe,error) {
@@ -97,7 +101,7 @@ func (p *Probe) prune() {
 	}
 	// Reclaim abandoned registrations without evicting any active grant.
 	for id,c:=range p.clients {
-		if n.Before(c.Created.Add(24*time.Hour)){continue}
+		if c.DevinFiles || n.Before(c.Created.Add(24*time.Hour)){continue}
 		used:=false
 		for _,q:=range p.pending{if q.Client==id{used=true}}
 		for _,q:=range p.codes{if q.Client==id{used=true}}
@@ -119,8 +123,8 @@ func (p *Probe) Command(v []string) string {
 		case "close":p.openUntil=time.Time{};p.event("enrollment","closed","","","");return "new enrollment closed"
 		case "list":
 			rows:=[]map[string]string{}
-			for _,q:=range p.pending {c:=p.clients[q.Client];rows=append(rows,map[string]string{"request_id":q.ID,"client_id":q.Client,"client_name_unverified":c.Name,"redirect_uri":q.Redirect,"scope":q.Scope,"capability":capabilityLabel(q.Operations),"decision":q.Decision,"expires":q.Expires.UTC().Format(time.RFC3339)})}
-			for id,g:=range p.grants {rows=append(rows,map[string]string{"grant_id":id,"client_id":g.Client,"client_name_unverified":p.clients[g.Client].Name,"scope":g.Scope,"capability":capabilityLabel(g.Operations),"revoked":fmt.Sprint(g.Revoked),"expires":g.Expires.UTC().Format(time.RFC3339)})}
+			for _,q:=range p.pending {c:=p.clients[q.Client];rows=append(rows,map[string]string{"request_id":q.ID,"client_id":q.Client,"client_name_unverified":c.Name,"redirect_uri":q.Redirect,"scope":q.Scope,"capability":c.capability(q.Operations),"decision":q.Decision,"expires":q.Expires.UTC().Format(time.RFC3339)})}
+			for id,g:=range p.grants {rows=append(rows,map[string]string{"grant_id":id,"client_id":g.Client,"client_name_unverified":p.clients[g.Client].Name,"scope":g.Scope,"capability":p.clients[g.Client].capability(g.Operations),"revoked":fmt.Sprint(g.Revoked),"expires":g.Expires.UTC().Format(time.RFC3339)})}
 			b,_:=json.Marshal(rows);return string(b)
 		}
 	}
@@ -172,8 +176,15 @@ func (p *Probe) ServeHTTP(w http.ResponseWriter,r *http.Request) {
 	case "/.well-known/oauth-authorization-server":
 		if r.Method!="GET"{method(w,"GET");return}
 		p.event("authorization_metadata","ok","","","")
-		writeJSON(w,200,map[string]any{"issuer":p.base,"authorization_endpoint":p.base+"/oauth/authorize","token_endpoint":p.base+"/oauth/token","registration_endpoint":p.base+"/oauth/register","response_types_supported":[]string{"code"},"grant_types_supported":[]string{"authorization_code","refresh_token"},"code_challenge_methods_supported":[]string{"S256"},"token_endpoint_auth_methods_supported":[]string{"client_secret_basic","client_secret_post","none"},"scopes_supported":[]string{scope,writeScope}})
+		metadata:=map[string]any{"issuer":p.base,"authorization_endpoint":p.base+"/oauth/authorize","token_endpoint":p.base+"/oauth/token","response_types_supported":[]string{"code"},"grant_types_supported":[]string{"authorization_code","refresh_token"},"code_challenge_methods_supported":[]string{"S256"},"token_endpoint_auth_methods_supported":[]string{"client_secret_basic","client_secret_post","none"},"scopes_supported":[]string{scope,writeScope}}
+		if p.devinFilesOnly {
+			metadata["token_endpoint_auth_methods_supported"]=[]string{"none"}
+		}else{
+			metadata["registration_endpoint"]=p.base+"/oauth/register"
+		}
+		writeJSON(w,200,metadata)
 	case "/oauth/register":
+		if p.devinFilesOnly {fail(w,404,"not_found");return}
 		if r.Method!="POST"{method(w,"POST");return};p.register(w,r)
 	case "/oauth/authorize":
 		if r.Method!="GET"{method(w,"GET");return};p.authorize(w,r)
@@ -189,13 +200,67 @@ func (p *Probe) ServeHTTP(w http.ResponseWriter,r *http.Request) {
 
 // Adapted from upstream _valid_redirect/_redirect_trusted. The probe is
 // intentionally limited to the documented Google callback host/path patterns.
-func validRedirect(raw string) bool {
+func validGoogleRedirect(raw string) bool {
 	if len(raw)>2048 || strings.ContainsAny(raw,"\\#\r\n\t "){return false}
 	u,err:=url.Parse(raw)
 	if err!=nil || u.Scheme!="https" || u.User!=nil || u.Port()!="" || u.Fragment!="" || u.RawPath!="" || u.RawQuery!="" || u.ForceQuery{return false}
 	switch u.Host {case "oauth-redirect.googleusercontent.com","oauth-redirect-sandbox.googleusercontent.com","oauth-redirect-test.googleusercontent.com":default:return false}
 	return (strings.HasPrefix(u.Path,"/r/") || strings.HasPrefix(u.Path,"/a/")) && len(u.Path)>3
 }
+// A callback binds the client integration, not the identity of its user.
+func (c client) isDevinProbe() bool {
+	return len(c.Redirects) == 1 && c.Redirects[0] == devinCallback
+}
+
+// The store can be read with the opt-in disabled. It still rejects mixed
+// redirect sets, and unrecognized callbacks never pass as Google clients.
+func (c client) validRedirectSet() bool {
+	if c.isDevinProbe() {
+		return true
+	}
+	for _, redirect := range c.Redirects {
+		if !validGoogleRedirect(redirect) {
+			return false
+		}
+	}
+	return len(c.Redirects) != 0
+}
+
+func (p *Probe) clientEnabled(c client) bool {
+	if p.devinFilesOnly {
+		return c.DevinFiles && c.isDevinProbe()
+	}
+	return !c.DevinFiles && (!c.isDevinProbe() || p.devinProbe)
+}
+func (c client) capability(operations bool) string {
+	if c.DevinFiles && operations {
+		return "pcagent file operations only: list directories, read and write files; no delete, commands or jobs"
+	}
+	return capabilityLabel(operations)
+}
+func (c client) validOperations(operations bool) bool {
+	if !c.isDevinProbe() {
+		return !c.DevinFiles
+	}
+	return operations == c.DevinFiles
+}
+func (p *Probe) provisionDevinFiles() (string,error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.devinFilesStore{return "",fmt.Errorf("provision requires an isolated Devin files store")}
+	p.prune()
+	for _,c:=range p.clients{
+		if c.DevinFiles{return "",fmt.Errorf("a Devin file client is already provisioned")}
+	}
+	if len(p.clients)>=maxClients{return "",fmt.Errorf("OAuth client store is full")}
+	id,err:=random("cli_")
+	if err!=nil{return "",err}
+	p.clients[id]=client{Method:"none",Name:"Devin files (local enrollment)",Scope:allScopes,Redirects:[]string{devinCallback},Created:p.now(),DevinFiles:true}
+	p.event("local_devin_files","provisioned",id,"","")
+	b,err:=json.Marshal(map[string]string{"client_id":id,"redirect_uri":devinCallback,"scope":allScopes})
+	return string(b),err
+}
+
 func mediaType(r *http.Request,expected string) bool {m,_,e:=mime.ParseMediaType(r.Header.Get("Content-Type"));return e==nil && m==expected}
 func decode(r *http.Request,v any) bool {
 	if !mediaType(r,"application/json"){return false}
@@ -205,15 +270,20 @@ func (p *Probe) register(w http.ResponseWriter,r *http.Request) {
 	if !p.now().Before(p.openUntil) || len(p.clients)>=maxClients{p.event("register","closed_or_full","","","");fail(w,429,"registration_closed");return}
 	var req struct{ Redirects []string `json:"redirect_uris"`; Name string `json:"client_name"`; Method string `json:"token_endpoint_auth_method"`; Grants []string `json:"grant_types"`; Responses []string `json:"response_types"`; Scope string `json:"scope"` }
 	if !decode(r,&req) || len(req.Redirects)==0 || len(req.Redirects)>6 || len(req.Name)>120{p.event("register","invalid_client_metadata","","","");fail(w,400,"invalid_client_metadata");return}
-	for _,v:=range req.Redirects{if !validRedirect(v){p.event("register","redirect_rejected","","","");fail(w,400,"invalid_redirect_uri");return}}
+	c:=client{Redirects:req.Redirects,Name:req.Name}
+	if !c.validRedirectSet() || !p.clientEnabled(c) {
+		p.event("register","redirect_rejected","","","");fail(w,400,"invalid_redirect_uri");return
+	}
 	for _,g:=range req.Grants{if g!="authorization_code" && g!="refresh_token"{fail(w,400,"invalid_client_metadata");return}}
 	for _,v:=range req.Responses{if v!="code"{fail(w,400,"invalid_client_metadata");return}}
 	if req.Method==""{req.Method="client_secret_basic"}
 	if req.Method!="client_secret_basic" && req.Method!="client_secret_post" && req.Method!="none"{fail(w,400,"invalid_client_metadata");return}
-	registeredScope,ok:=normalizeScope(req.Scope,allScopes)
-	if !ok{p.event("register","invalid_scope","","","");fail(w,400,"invalid_client_metadata");return}
+	defaultScope:=allScopes
+	if c.isDevinProbe(){defaultScope=scope}
+	registeredScope,ok:=normalizeScope(req.Scope,defaultScope)
+	if !ok || (c.isDevinProbe() && registeredScope!=scope){p.event("register","invalid_scope","","","");fail(w,400,"invalid_client_metadata");return}
 	id,err:=random("cli_");if err!=nil{fail(w,500,"server_error");return}
-	c:=client{Method:req.Method,Name:req.Name,Redirects:req.Redirects,Scope:registeredScope,Created:p.now()}
+	c.Method,c.Scope,c.Created=req.Method,registeredScope,p.now()
 	res:=map[string]any{"client_id":id,"client_id_issued_at":p.now().Unix(),"redirect_uris":req.Redirects,"token_endpoint_auth_method":req.Method,"grant_types":[]string{"authorization_code","refresh_token"},"response_types":[]string{"code"},"scope":registeredScope}
 	if req.Method!="none"{secret,err:=random("cs_");if err!=nil{fail(w,500,"server_error");return};c.Secret=hash(secret);res["client_secret"]=secret;res["client_secret_expires_at"]=0}
 	p.clients[id]=c;p.event("register","ok",id,"","");writeJSON(w,201,res)
@@ -249,8 +319,8 @@ func (p *Probe) authorize(w http.ResponseWriter,r *http.Request) {
 	q,err:=url.ParseQuery(r.URL.RawQuery)
 	if err!=nil || !one(q){fail(w,400,"invalid_request");return}
 	cid:=q.Get("client_id");c,ok:=p.clients[cid]
-	if !ok{p.event("authorize","unknown_client","","","");fail(w,400,"invalid_client");return}
-	if !contains(c.Redirects,q.Get("redirect_uri")) || !validRedirect(q.Get("redirect_uri")){p.event("authorize","redirect_rejected",cid,"","");fail(w,400,"invalid_request");return}
+	if !ok || !p.clientEnabled(c){p.event("authorize","unknown_client","","","");fail(w,400,"invalid_client");return}
+	if !contains(c.Redirects,q.Get("redirect_uri")) || !c.validRedirectSet(){p.event("authorize","redirect_rejected",cid,"","");fail(w,400,"invalid_request");return}
 	if q.Get("resource")!=p.resource {p.event("authorize","resource_mismatch",cid,"","");fail(w,400,"invalid_target");return}
 	requested,ok:=normalizeScope(q.Get("scope"),scope)
 	if !ok || !scopeSubset(requested,c.Scope){p.event("authorize","invalid_scope",cid,"","");fail(w,400,"invalid_scope");return}
@@ -260,16 +330,17 @@ func (p *Probe) authorize(w http.ResponseWriter,r *http.Request) {
 	if !p.now().Before(p.openUntil) || len(p.pending)>=maxPending{p.event("authorize","closed_or_full",cid,"","");fail(w,429,"registration_closed");return}
 	ticket,err:=random("wait_");if err!=nil{fail(w,500,"server_error");return}
 	id,err:=random("req_");if err!=nil{fail(w,500,"server_error");return}
-	p.pending[hash(ticket)]=pending{ID:id,Client:cid,Redirect:q.Get("redirect_uri"),State:q.Get("state"),Challenge:q.Get("code_challenge"),Scope:requested,Expires:p.now().Add(5*time.Minute),Operations:len(p.tools)>0}
+	p.pending[hash(ticket)]=pending{ID:id,Client:cid,Redirect:q.Get("redirect_uri"),State:q.Get("state"),Challenge:q.Get("code_challenge"),Scope:requested,Expires:p.now().Add(5*time.Minute),Operations:len(p.tools)>0 && (!c.isDevinProbe() || c.DevinFiles)}
 	p.event("authorize","pending",cid,id,"")
 	http.Redirect(w,r,"/oauth/wait/"+ticket,http.StatusSeeOther)
 }
 func (p *Probe) wait(w http.ResponseWriter,ticket string) {
 	key:=hash(ticket);q,ok:=p.pending[key]
-	if !ok{fail(w,410,"request_expired");return}
+	c,known:=p.clients[q.Client]
+	if !ok || !known || !p.clientEnabled(c){fail(w,410,"request_expired");return}
 	if q.Decision==""{
 		w.Header().Set("Content-Type","text/html; charset=utf-8")
-		fmt.Fprintf(w,`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="2"><title>pcagent approval</title></head><body><h1>Waiting for local approval</h1><p>Confirm this request ID in the pcagent local console:</p><p>%s</p><p>Requested scope: %s</p><p>%s</p><p>No credentials are entered on this page.</p></body></html>`,html.EscapeString(q.ID),html.EscapeString(q.Scope),html.EscapeString(capabilityLabel(q.Operations)));return
+		fmt.Fprintf(w,`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="2"><title>pcagent approval</title></head><body><h1>Waiting for local approval</h1><p>Confirm this request ID in the pcagent local console:</p><p>%s</p><p>Requested scope: %s</p><p>%s</p><p>No credentials are entered on this page.</p></body></html>`,html.EscapeString(q.ID),html.EscapeString(q.Scope),html.EscapeString(c.capability(q.Operations)));return
 	}
 	dest,_:=url.Parse(q.Redirect)
 	values:=dest.Query();values.Set("state",q.State)
@@ -305,6 +376,9 @@ func (p *Probe) tokenEndpoint(w http.ResponseWriter,r *http.Request) {
 	if r.URL.Path=="/oauth/revoke"{
 		k:=hash(v.Get("token"));for _,m:=range []map[digest]token{p.access,p.refresh,p.spent}{if t,ok:=m[k];ok && p.grants[t.Grant].Client==cid{p.revoke(t.Grant);break}}
 		w.WriteHeader(200);return
+	}
+	if !p.clientEnabled(p.clients[cid]){
+		p.event("token","invalid_client",cid,"","");fail(w,401,"invalid_client");return
 	}
 	// Refresh is bound to exactly one resource by its grant. Omission is
 	// permitted only for refresh; an explicitly supplied value must match.

@@ -50,6 +50,9 @@ type Config struct {
 	DefaultTimeout time.Duration // default exec timeout
 	MaxConcurrent  int           // max concurrent exec jobs
 	MCPPublicURL string // empty disables all MCP/OAuth routes
+	MCPDevinProbe bool  // opt in to the exact Devin callback, for check_connection only
+	MCPDevinFiles bool  // dedicated listener with only the locally provisioned Devin file client
+	MCPProtectedDirs []string // existing installation/data boundaries to preserve on the dedicated listener
 }
 
 // Server is the pcagent server.
@@ -58,6 +61,7 @@ type Server struct {
 	store    *store.Store
 	serverID string
 	mcp *mcpprobe.Persistent
+	devinFiles *devinFileGuard
 	start    time.Time
 	sem      chan struct{}
 	cancels  sync.Map // jobID -> context.CancelFunc (running exec jobs)
@@ -75,6 +79,18 @@ func New(cfg Config) (*Server, error) {
 	if cfg.DataDir == "" {
 		return nil, errors.New("DataDir is required")
 	}
+	if (cfg.MCPDevinProbe || cfg.MCPDevinFiles) && cfg.MCPPublicURL == "" {
+		return nil, errors.New("the Devin MCP options require an MCP public URL")
+	}
+	if cfg.MCPDevinProbe && cfg.MCPDevinFiles {
+		return nil, errors.New("Devin probe and dedicated files-only mode are mutually exclusive")
+	}
+	var files *devinFileGuard
+	if cfg.MCPDevinFiles {
+		var err error
+		files,err=newDevinFileGuard(cfg)
+		if err!=nil{return nil,err}
+	}
 	if cfg.DefaultTimeout <= 0 {
 		cfg.DefaultTimeout = DefaultJobTimeout
 	}
@@ -88,9 +104,9 @@ func New(cfg Config) (*Server, error) {
 	serverID,err:=st.ServerID()
 	if err!=nil{return nil,fmt.Errorf("server identity: %w",err)}
 	jobContext, cancelJobs := context.WithCancel(context.Background())
-	s := &Server{serverID:serverID,jobContext:jobContext,cancelJobs:cancelJobs,cfg:cfg,store:st,start:time.Now(),sem:make(chan struct{},cfg.MaxConcurrent)}
+	s := &Server{serverID:serverID,jobContext:jobContext,cancelJobs:cancelJobs,cfg:cfg,store:st,devinFiles:files,start:time.Now(),sem:make(chan struct{},cfg.MaxConcurrent)}
 	if cfg.MCPPublicURL != "" {
-		s.mcp, err = mcpprobe.NewPersistentWithTools(cfg.MCPPublicURL, st.Dir(), operationTools(), s.invokeMCP)
+		s.mcp, err = mcpprobe.NewPersistentWithTools(cfg.MCPPublicURL, st.Dir(), operationTools(cfg.MCPDevinFiles), s.invokeMCP, cfg.MCPDevinProbe, cfg.MCPDevinFiles)
 		if err != nil { cancelJobs();return nil, fmt.Errorf("MCP store: %w", err) }
 	}
 	n, err := st.MarkRunningJobsUnknown()
@@ -134,6 +150,7 @@ func (s *Server) Store() *store.Store { return s.store }
 // absent: admin is a local-only subcommand (`pcagent admin ...`).
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	if !s.cfg.MCPDevinFiles {
 	mux.HandleFunc("/v1/status", s.wrap(s.handleStatus))
 	mux.HandleFunc("/v1/files/list", s.wrap(s.handleFilesList))
 	mux.HandleFunc("/v1/files/read", s.wrap(s.handleFilesRead))
@@ -142,6 +159,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/exec", s.wrap(s.handleExec))
 	mux.HandleFunc("/v1/jobs", s.wrap(s.handleJobsList))
 	mux.HandleFunc("/v1/jobs/", s.wrap(s.handleJobsSub))
+	}
 	if s.mcp != nil {
 		for _, path := range []string{"/mcp", "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server", "/oauth/register", "/oauth/authorize", "/oauth/token", "/oauth/revoke", "/oauth/wait/"} { mux.Handle(path, s.mcp) }
 	}
@@ -479,7 +497,9 @@ func (s *Server) handleFilesList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	entries, err := os.ReadDir(p)
+	var entries []os.DirEntry
+	var err error
+	if s.devinFiles!=nil { entries,err=s.devinFiles.list(p) } else { entries,err=os.ReadDir(p) }
 	if err != nil {
 		s.writeErr(w, r, http.StatusBadRequest, err.Error(), "list_failed")
 		return
@@ -515,7 +535,9 @@ func (s *Server) handleFilesRead(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	b, err := os.ReadFile(p)
+	var b []byte
+	var err error
+	if s.devinFiles!=nil { b,err=s.devinFiles.read(p) } else { b,err=os.ReadFile(p) }
 	if err != nil {
 		s.writeErr(w, r, http.StatusBadRequest, err.Error(), "read_failed")
 		return
@@ -535,6 +557,14 @@ func (s *Server) handleFilesWrite(w http.ResponseWriter, r *http.Request) {
 	}
 	p, ok := s.guardPath(w, r, req.Path)
 	if !ok {
+		return
+	}
+	if s.devinFiles!=nil {
+		if err:=s.devinFiles.write(p,[]byte(req.Content),req.Mkdir);err!=nil {
+			s.writeErr(w,r,http.StatusBadRequest,err.Error(),"write_failed")
+			return
+		}
+		writeJSON(w,http.StatusOK,proto.FilesWriteResponse{Path:p,Size:int64(len(req.Content))})
 		return
 	}
 	if req.Mkdir {

@@ -24,10 +24,11 @@ func (p *Probe) mcp(w http.ResponseWriter,r *http.Request) {
 	a:=strings.Fields(r.Header.Get("Authorization"))
 	if len(r.Header.Values("Authorization"))!=1 || len(a)!=2 || !strings.EqualFold(a[0],"Bearer"){p.event("mcp","missing_auth","","","");p.unauthorized(w);return}
 	t,ok:=p.access[hash(a[1])];g,valid:=p.grants[t.Grant]
-	if !ok || !valid || g.Revoked || g.Resource!=p.resource{p.event("mcp","invalid_auth","","","");p.unauthorized(w);return}
+	c,known:=p.clients[g.Client]
+	if !ok || !valid || !known || !p.clientEnabled(c) || g.Revoked || g.Resource!=p.resource{p.event("mcp","invalid_auth","","","");p.unauthorized(w);return}
 	// A pre-integration grant must never gain operation access through an
 	// upgrade. Probe-only grants retain their original read-only behavior.
-	operations:=g.Operations && len(p.tools)>0
+	operations:=g.Operations && len(p.tools)>0 && (!c.isDevinProbe() || (p.devinFilesOnly && c.DevinFiles))
 	if !scopeSubset(t.Scope,g.Scope) || (!operations && !scopeSubset(scope,t.Scope)){
 		p.event("mcp","insufficient_scope",g.Client,"",t.Grant)
 		w.Header().Set("WWW-Authenticate",`Bearer error="insufficient_scope", scope="mcp:read"`)
@@ -51,7 +52,9 @@ func (p *Probe) mcp(w http.ResponseWriter,r *http.Request) {
 		version:=v.Version;if !supported(version){version=protocol}
 		p.event("mcp_initialize","ok",g.Client,"",t.Grant)
 		name,instructions:="pcagent-mcp-probe","Read-only connection test with synthetic data. No access to files, PC state, or commands."
-		if operations{name="pcagent";instructions="Authorized remote PC operations. Commands run as the server account. Mutating tools may change the host; respect user consent and client tool policies. Exec submits an asynchronous job; use the same job_id for retries and poll its status."}
+		if operations{
+			if c.DevinFiles{name="pcagent-files";instructions="Authorized file listing, reading and writing. Respect user consent and client tool policies. No deletion, commands or jobs."}else{name="pcagent";instructions="Authorized remote PC operations. Commands run as the server account. Mutating tools may change the host; respect user consent and client tool policies. Exec submits an asynchronous job; use the same job_id for retries and poll its status."}
+		}
 		rpcResult(w,q.ID,map[string]any{"protocolVersion":version,"capabilities":map[string]any{"tools":map[string]any{}},"serverInfo":map[string]string{"name":name,"version":"0.1.0"},"instructions":instructions})
 	case "ping":rpcResult(w,q.ID,map[string]any{})
 	case "tools/list":
