@@ -171,12 +171,17 @@ $lblMcp.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
 $form.Controls.Add($lblMcp)
 
 $btnMcp = New-Object System.Windows.Forms.Button
-$btnMcp.Text = 'Gemini MCP 管理'
+$btnMcp.Text = 'MCP 管理…'
 $btnMcp.Location = New-Object System.Drawing.Point(374, $script:rowY)
 $btnMcp.Size = New-Object System.Drawing.Size(130, 28)
+$mcpMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$mcpGemini = $mcpMenu.Items.Add('Google/Gemini MCP 管理')
+$mcpDevin = $mcpMenu.Items.Add('Devin MCP 管理')
+$mcpGemini.Add_Click({ Show-McpDialog })
+$mcpDevin.Add_Click({ Show-DevinMcpTargetPicker })
 $btnMcp.Add_Click({
     if (Test-ServerActionBusy) { Set-Status 'サーバー操作中です'; return }
-    Show-McpDialog
+    $mcpMenu.Show($btnMcp, [System.Windows.Forms.ToolStripDropDownDirection]::BelowRight)
 })
 $form.Controls.Add($btnMcp)
 $script:rowY += 36
@@ -730,9 +735,16 @@ function Update-McpDialogButtons {
     $idle = -not $d.Busy -and -not (Test-ServerActionBusy)
     $stopped = $view -and $view.State -eq 'stopped'
     $ready = $view -and $view.State -eq 'on' -and $view.Origin -ceq $d.Origin
-    $d.EnabledBox.Enabled = $idle -and $stopped
-    $d.Apply.Enabled = $d.EnabledBox.Enabled -and ($d.EnabledBox.Checked -ne $d.Configured)
-    $d.Open.Enabled = $idle -and $ready -and $d.ListValid
+    if ($d.DevinTarget) {
+        $ready = $null -ne $d.DevinStatus -and $d.ListValid
+        $d.Provision.Enabled = $idle -and $ready -and -not $d.DevinStatus.client_id
+        $d.CopyConfig.Enabled = $idle -and $ready -and [bool]$d.DevinStatus.client_id
+        $d.Open.Enabled = $d.CopyConfig.Enabled
+    } else {
+        $d.EnabledBox.Enabled = $idle -and $stopped
+        $d.Apply.Enabled = $d.EnabledBox.Enabled -and ($d.EnabledBox.Checked -ne $d.Configured)
+        $d.Open.Enabled = $idle -and $ready -and $d.ListValid
+    }
     $d.CloseEnrollment.Enabled = $idle -and $d.ListValid
     $row = Get-McpSelectedRow
     $pending = $row -and $row.request_id -and -not $row.decision
@@ -754,25 +766,35 @@ function Refresh-McpDialog {
     if (Test-ServerActionBusy) { $d.ListValid = $false; Update-McpDialogButtons; return }
     $d.Busy = $true
     try {
-        $cfg = Get-PcagentConfig
-        $view = if ($script:LastSnapshot) { $script:LastSnapshot.Mcp } else { $null }
-        # Use one exact store/origin for this dialog. Never operate on a new
-        # data directory or hostname using a selection from the old one.
-        if (-not (Test-PcagentSameFolder $cfg['DATA_DIR'] $d.DataDir)) { throw 'データフォルダが変わりました。管理画面を開き直してください' }
-        $configured = $cfg['MCP_ENABLED'] -eq 'true'
-        if ($configured -ne $d.Configured) { $d.Configured = $configured; $d.EnabledBox.Checked = $configured }
-        $d.Runtime.Text = if ($view) { "Gemini 用: $($view.State)   /   設定: $(if ($configured) { 'ON' } else { 'OFF' })" } else { 'Gemini 用: 稼働状態不明' }
-        if ($view -and $view.Origin -and $view.Origin -cne $d.Origin) { throw '公開 URL が変わりました。管理画面を開き直してください' }
         $rows = @()
-        $exists = Test-Path -LiteralPath (Join-Path $d.DataDir 'oauth.json') -PathType Leaf
-        # A healthy running MCP endpoint may have an empty/unobservable local
-        # store. Trust a successful local admin list, not file existence alone.
-        # Never treat a failed list as an empty successful result.
-        $ready = $view -and $view.State -eq 'on' -and $d.Origin -and $view.Origin -ceq $d.Origin
-        $canList = $exists -or $ready
-        if ($canList) {
-            if (-not $d.Origin) { throw '公開 URL を確認できません。Tailscale を確認してください' }
-            $rows = @(Invoke-PcagentMcpAdmin -Action list -Config $cfg -Origin $d.Origin)
+        if ($d.DevinTarget) {
+            $d.DevinStatus = $null
+            $status = Confirm-PcagentDevinTarget -Target $d.DevinTarget
+            $rows = @(Invoke-PcagentDevinStoreAdmin -Action list -Target $d.DevinTarget)
+            $d.DevinStatus = $status
+            $d.Runtime.Text = if ($status.accepting) { 'Devin 専用: 新規認可を受付中' } else { 'Devin 専用: 新規認可の受付停止中（既存連携は別）' }
+            $canList = $true
+        } else {
+            $cfg = Get-PcagentConfig
+            $view = if ($script:LastSnapshot) { $script:LastSnapshot.Mcp } else { $null }
+            # Use one exact store/origin for this dialog. Never operate on a new
+            # data directory or hostname using a selection from the old one.
+            if (-not (Test-PcagentSameFolder $cfg['DATA_DIR'] $d.DataDir)) { throw 'データフォルダが変わりました。管理画面を開き直してください' }
+            $configured = $cfg['MCP_ENABLED'] -eq 'true'
+            if ($configured -ne $d.Configured) { $d.Configured = $configured; $d.EnabledBox.Checked = $configured }
+            $d.Runtime.Text = if ($view) { "Gemini 用: $($view.State)   /   設定: $(if ($configured) { 'ON' } else { 'OFF' })" } else { 'Gemini 用: 稼働状態不明' }
+            if ($view -and $view.Origin -and $view.Origin -cne $d.Origin) { throw '公開 URL が変わりました。管理画面を開き直してください' }
+            $rows = @()
+            $exists = Test-Path -LiteralPath (Join-Path $d.DataDir 'oauth.json') -PathType Leaf
+            # A healthy running MCP endpoint may have an empty/unobservable local
+            # store. Trust a successful local admin list, not file existence alone.
+            # Never treat a failed list as an empty successful result.
+            $ready = $view -and $view.State -eq 'on' -and $d.Origin -and $view.Origin -ceq $d.Origin
+            $canList = $exists -or $ready
+            if ($canList) {
+                if (-not $d.Origin) { throw '公開 URL を確認できません。Tailscale を確認してください' }
+                $rows = @(Invoke-PcagentMcpAdmin -Action list -Config $cfg -Origin $d.Origin)
+            }
         }
         $selected = Get-McpSelectedRow
         $selectedId = if ($selected) { [string]$selected.request_id + [string]$selected.grant_id } else { '' }
@@ -802,15 +824,23 @@ function Refresh-McpDialog {
         } finally { $d.List.EndUpdate() }
         $d.ListValid = $canList
         if (-not $canList) { $d.Status.Text = 'Gemini 用の連携ストアは未作成です。Gemini MCP を有効にしてサーバーを起動してください。' }
-        elseif ($d.Status.Text -like '確認失敗:*' -or $d.Status.Text -like '*連携ストアは未作成*') { $d.Status.Text = 'Gemini 用の連携一覧を更新しました。' }
+        elseif ($d.Status.Text -like '確認失敗:*' -or $d.Status.Text -like '*連携ストアは未作成*') {
+            $d.Status.Text = if ($d.DevinTarget) { 'Devin 専用の連携一覧を更新しました。' } else { 'Gemini 用の連携一覧を更新しました。' }
+        }
     } catch {
         $d.ListValid = $false
+        if ($d.DevinTarget) { $d.DevinStatus = $null; $d.Runtime.Text = 'Devin 専用: 選択した稼働先を確認できません' }
         $d.List.Items.Clear()
         $d.Status.Text = "確認失敗: $($_.Exception.Message)"
     } finally {
         $d.Busy = $false
         Update-McpDialogButtons
     }
+}
+
+function Confirm-McpDialogMessage {
+    param($Owner,[string]$Message,[string]$Title)
+    return ([System.Windows.Forms.MessageBox]::Show($Owner,$Message,$Title,'YesNo','Warning','Button2') -eq [System.Windows.Forms.DialogResult]::Yes)
 }
 
 function Invoke-McpDialogAction {
@@ -823,8 +853,24 @@ function Invoke-McpDialogAction {
     $d.Busy = $true
     Update-McpDialogButtons
     try {
-        $cfg = Get-PcagentConfig
-        if (-not (Test-PcagentSameFolder $cfg['DATA_DIR'] $d.DataDir)) { throw 'データフォルダが変わりました。開き直してください' }
+        $label = if ($d.DevinTarget) { 'Devin 専用' } else { 'Gemini' }
+        if ($d.DevinTarget) {
+            if (-not $d.ListValid -or $Action -eq 'apply') { throw 'Devin の管理対象を確認できません。' }
+            $initial = Confirm-PcagentDevinTarget -Target $d.DevinTarget
+            if ($Action -eq 'copy') {
+                $config = Get-PcagentDevinConfigText -Target $d.DevinTarget -ClientId $initial.client_id
+                [System.Windows.Forms.Clipboard]::SetText($config)
+                $d.Status.Text = 'Devin 用の設定をコピーしました。Devin 側の個人用 MCP 設定に登録してください。'
+                return
+            }
+            if ($Action -eq 'provision-devin-files') {
+                if ($initial.client_id) { throw 'Devin 用のクライアント ID は設定済みです。' }
+                if (-not (Confirm-McpDialogMessage -Owner $d.Form -Message 'Devin 用のクライアント ID を作成します。これだけではファイル操作は許可されません。' -Title 'Devin クライアント ID 作成')) { return }
+            } elseif ($Action -eq 'open' -and -not $initial.client_id) { throw '先に Devin 用のクライアント ID を作成してください。' }
+        } else {
+            $cfg = Get-PcagentConfig
+            if (-not (Test-PcagentSameFolder $cfg['DATA_DIR'] $d.DataDir)) { throw 'データフォルダが変わりました。開き直してください' }
+        }
         if ($Action -eq 'apply') {
             $enable = $d.EnabledBox.Checked
             if ($enable) {
@@ -844,31 +890,45 @@ function Invoke-McpDialogAction {
             if (-not $row -or -not $row.request_id -or $row.decision) { throw '未決定のリクエストを選択してください' }
             $id = [string]$row.request_id
             if ($Action -eq 'approve') {
-                $message = "ブラウザの Request ID と一致することを確認してください。" + [Environment]::NewLine + [Environment]::NewLine +
+                if ($d.DevinTarget -and ($row.client_id -cne $initial.client_id -or
+                    $row.redirect_uri -cne 'https://api.devin.ai/mcp/oauth/callback' -or
+                    $row.scope -cnotin @('mcp:read','mcp:write','mcp:read mcp:write'))) { throw '選択した Devin のクライアント・Callback・権限を照合できません。' }
+                $message = "元のブラウザの Request ID と一致する場合だけ承認してください。" + [Environment]::NewLine +
+                    "接続先: $($d.Origin)" + [Environment]::NewLine +
                     "Request ID: $id" + [Environment]::NewLine + "Client ID: $($row.client_id)" + [Environment]::NewLine +
                     "Callback: $($row.redirect_uri)" + [Environment]::NewLine + "scope: $($row.scope)" + [Environment]::NewLine + "権限: $($row.capability)"
-                if ([System.Windows.Forms.MessageBox]::Show($d.Form,$message,'Gemini MCP 承認','YesNo','Warning') -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+                if (-not (Confirm-McpDialogMessage -Owner $d.Form -Message $message -Title "$label MCP 承認")) { return }
             }
         } elseif ($Action -eq 'revoke') {
             if (-not $row -or -not $row.grant_id -or $row.revoked -cne 'false') { throw '有効な Grant を選択してください' }
             $id = [string]$row.grant_id
-            if ([System.Windows.Forms.MessageBox]::Show($d.Form,("Grant を失効させますか？ 後続の呼び出しは拒否されます。受理済みのジョブは自動停止しません。" + [Environment]::NewLine + $id),'Gemini MCP 失効','YesNo','Warning') -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+            if (-not (Confirm-McpDialogMessage -Owner $d.Form -Message ("Grant を失効させますか？ 後続の呼び出しは拒否されます。受理済みの処理は自動停止しません。" + [Environment]::NewLine + $id) -Title "$label MCP 失効")) { return }
         }
         if (Test-ServerActionBusy) { throw 'サーバー操作中です' }
-        $actual = Get-PcagentMcpOrigin
-        $cfg = Get-PcagentConfig
-        if (-not (Test-PcagentSameFolder $cfg['DATA_DIR'] $d.DataDir) -or -not $actual -or $actual -cne $d.Origin) { throw '管理対象が変わりました。開き直してください' }
-        if ($Action -in @('open','approve','deny')) {
-            $view = Get-PcagentMcpView -Config $cfg -Runtime (Get-PcagentRuntimeState) -Origin $actual
-            if ($view.State -ne 'on') { throw 'MCP の起動状態を確認できません' }
+        if ($d.DevinTarget) {
+            $verified = Confirm-PcagentDevinTarget -Target $d.DevinTarget
+            if ($verified.client_id -cne $initial.client_id) { throw 'Devin 用のクライアント ID が変わりました。' }
+            [void](Invoke-PcagentDevinStoreAdmin -Action $Action -Id $id -Target $d.DevinTarget)
+        } else {
+            $actual = Get-PcagentMcpOrigin
+            $cfg = Get-PcagentConfig
+            if (-not (Test-PcagentSameFolder $cfg['DATA_DIR'] $d.DataDir) -or -not $actual -or $actual -cne $d.Origin) { throw '管理対象が変わりました。開き直してください' }
+            if ($Action -in @('open','approve','deny')) {
+                $view = Get-PcagentMcpView -Config $cfg -Runtime (Get-PcagentRuntimeState) -Origin $actual
+                if ($view.State -ne 'on') { throw 'MCP の起動状態を確認できません' }
+            }
+            [void](Invoke-PcagentMcpAdmin -Action $Action -Id $id -Config $cfg -Origin $actual)
         }
-        [void](Invoke-PcagentMcpAdmin -Action $Action -Id $id -Config $cfg -Origin $actual)
         $d.Status.Text = switch ($Action) {
-            'open' { 'Gemini 用の新規連携を5分間受け付けます。上の URL は Gemini 用です。Devin の受付は変わりません。' }
-            'close' { 'Gemini 用の新規連携の受付を停止しました。' }
-            'approve' { 'Gemini 用のリクエストを承認しました。元のブラウザで連携を完了してください。' }
-            'deny' { 'Gemini 用のリクエストを拒否しました。' }
-            'revoke' { 'Gemini 用の Grant を失効しました。' }
+            'provision-devin-files' { 'Devin 用のクライアント ID を作成しました。「Devin 用設定をコピー」へ進めます。' }
+            'open' {
+                if ($d.DevinTarget) { 'Devin 専用の新規認可を5分間受け付けます。Devin 側でセットアップし、元の Request ID を確認してください。' }
+                else { 'Gemini 用の新規連携を5分間受け付けます。上の URL は Gemini 用です。Devin の受付は変わりません。' }
+            }
+            'close' { "$label の新規連携の受付を停止しました。" }
+            'approve' { "$label のリクエストを承認しました。元のブラウザで連携を完了してください。" }
+            'deny' { "$label のリクエストを拒否しました。" }
+            'revoke' { "$label の Grant を失効しました。" }
         }
     } catch { $d.Status.Text = "確認失敗: $($_.Exception.Message)" }
     finally {
@@ -877,101 +937,234 @@ function Invoke-McpDialogAction {
     }
 }
 
-function Show-McpDialog {
-    if ($script:McpDialog) { return }
-    $cfg = Get-PcagentConfig
-    $view = if ($script:LastSnapshot) { $script:LastSnapshot.Mcp } else { $null }
-    $origin = if ($view) { [string]$view.Origin } else { '' }
-    $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = 'pcagent — Google/Gemini MCP 管理'
-    $dlg.ClientSize = New-Object System.Drawing.Size(670, 479)
-    $dlg.StartPosition = 'CenterParent'
-    $dlg.FormBorderStyle = 'FixedDialog'
-    $dlg.MinimizeBox = $false
-    $dlg.MaximizeBox = $false
-    $dlg.ShowInTaskbar = $false
-    $timerMcp = New-Object System.Windows.Forms.Timer
-    $timerMcp.Interval = 2000
+
+# Layout follows the available width. The single vertical scroller contains
+# every control, including action rows; tabbing brings focused items into view.
+function New-McpScrollableForm {
+    param([string]$Title,[int]$Height = 510)
+    $dialog = New-Object System.Windows.Forms.Form
+    $dialog.Text = $Title
+    $dialog.StartPosition = 'CenterParent'
+    $dialog.FormBorderStyle = 'Sizable'
+    $dialog.MinimizeBox = $false
+    $dialog.ShowInTaskbar = $false
+    $dialog.MinimumSize = New-Object System.Drawing.Size(320,230)
+    $working = [System.Windows.Forms.Screen]::FromControl($form).WorkingArea
+    $dialog.ClientSize = New-Object System.Drawing.Size(([Math]::Min(680,$working.Width - 50)),([Math]::Min($Height,$working.Height - 70)))
+
+    $scroll = New-Object System.Windows.Forms.Panel
+    $scroll.AutoScroll = $true
+    $scroll.Dock = 'Fill'
+    $scroll.TabIndex = 0
+    $body = New-Object System.Windows.Forms.TableLayoutPanel
+    $body.Dock = 'Top'
+    $body.AutoSize = $true
+    $body.AutoSizeMode = 'GrowAndShrink'
+    $body.Padding = New-Object System.Windows.Forms.Padding(8)
+    $body.ColumnCount = 1
+    [void]$body.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('Percent',100)))
+    $scroll.Controls.Add($body)
+    $dialog.Controls.Add($scroll)
+    $scroll.Tag = $body
+    $scroll.Add_Resize({ param($sender,$e); Resize-McpScrollableForm -Panel $sender })
+    return [pscustomobject]@{Form=$dialog; Scroll=$scroll; Body=$body}
+}
+
+function Resize-McpScrollableForm {
+    param($Panel)
+    $body = $Panel.Tag
+    if (-not $body) { return }
+    $width = [Math]::Max(80,$Panel.ClientSize.Width - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth - $body.Padding.Horizontal - 8)
+    $body.SuspendLayout()
     try {
-        $d = [pscustomobject]@{ Form=$dlg; Origin=$origin; DataDir=$cfg['DATA_DIR']; Configured=($cfg['MCP_ENABLED'] -eq 'true'); Busy=$false; ListValid=$false;
-            EnabledBox=$null; Apply=$null; Runtime=$null; List=$null; Detail=$null; Status=$null;
-            Open=$null; CloseEnrollment=$null; Approve=$null; Deny=$null; Revoke=$null; Refresh=$null }
-        $script:McpDialog = $d
+        foreach ($c in $body.Controls) {
+            if ($c -is [System.Windows.Forms.FlowLayoutPanel] -or $c -is [System.Windows.Forms.Label]) {
+                $c.MaximumSize = New-Object System.Drawing.Size($width,0)
+            }
+        }
+    } finally { $body.ResumeLayout($true) }
+}
+
+function Add-McpFormRow {
+    param($Layout,$Control)
+    $index = $Layout.Body.RowCount
+    $Layout.Body.RowCount = $index + 1
+    [void]$Layout.Body.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize')))
+    if ($Control -isnot [System.Windows.Forms.Label]) { $Control.Anchor = 'Left,Right' }
+    $Control.TabIndex = $index
+    $Layout.Body.Controls.Add($Control,0,$index)
+}
+
+function New-McpFormLabel {
+    param([string]$Text)
+    $c = New-Object System.Windows.Forms.Label
+    $c.AutoSize = $true
+    $c.Margin = New-Object System.Windows.Forms.Padding(3,4,3,4)
+    $c.Text = $Text
+    return $c
+}
+
+function New-McpButtonRow {
+    $row = New-Object System.Windows.Forms.FlowLayoutPanel
+    $row.AutoSize = $true
+    $row.AutoSizeMode = 'GrowAndShrink'
+    $row.WrapContents = $true
+    $row.FlowDirection = 'LeftToRight'
+    return $row
+}
+
+function Add-McpFormButton {
+    param($Row,[string]$Text)
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text = $Text
+    $b.AutoSize = $true
+    $b.AutoSizeMode = 'GrowAndShrink'
+    $b.MinimumSize = New-Object System.Drawing.Size(80,27)
+    $b.TabIndex = $Row.Controls.Count
+    $Row.Controls.Add($b)
+    return $b
+}
+
+function New-McpDialogControls {
+    param([string]$Origin,[string]$DataDir,[bool]$Configured,$DevinTarget)
+    $provider = if ($DevinTarget) { 'Devin 専用' } else { 'Google/Gemini' }
+    $layout = New-McpScrollableForm -Title "pcagent — $provider MCP 管理"
+    $d = [pscustomobject]@{ Form=$layout.Form; Layout=$layout; Origin=$Origin; DataDir=$DataDir; Configured=$Configured; Busy=$false; ListValid=$false;
+        DevinTarget=$DevinTarget; DevinStatus=$null; EnabledBox=$null; Apply=$null; Runtime=$null; Url=$null; ScopeNote=$null; List=$null; Detail=$null; Status=$null;
+        Provision=$null; CopyConfig=$null; Open=$null; CloseEnrollment=$null; Approve=$null; Deny=$null; Revoke=$null; Refresh=$null; Close=$null }
+    if (-not $DevinTarget) {
         $d.EnabledBox = New-Object System.Windows.Forms.CheckBox
         $d.EnabledBox.Text = 'Gemini MCP を有効にする（停止中に変更）'
-        $d.EnabledBox.Location = New-Object System.Drawing.Point(12,12)
-        $d.EnabledBox.Size = New-Object System.Drawing.Size(310,26)
-        $d.EnabledBox.Checked = $d.Configured
-        $dlg.Controls.Add($d.EnabledBox)
+        $d.EnabledBox.AutoSize = $true
+        $d.EnabledBox.Checked = $Configured
+        Add-McpFormRow $layout $d.EnabledBox
         $d.EnabledBox.Add_CheckedChanged({ Update-McpDialogButtons })
-        $d.Runtime = New-Object System.Windows.Forms.Label
-        $d.Runtime.Location = New-Object System.Drawing.Point(12,43)
-        $d.Runtime.Size = New-Object System.Drawing.Size(644,20)
-        $dlg.Controls.Add($d.Runtime)
-        $urlLabel = New-Object System.Windows.Forms.TextBox
-        $urlLabel.Location = New-Object System.Drawing.Point(12,66)
-        $urlLabel.Size = New-Object System.Drawing.Size(644,23)
-        $urlLabel.ReadOnly = $true
-        $urlLabel.Text = if ($origin) { "$origin/mcp" } else { 'Gemini 用の公開 URL 未確認' }
-        $urlLabel.AccessibleName = 'Gemini 用の公開 URL（HTTPS 443）'
-        $dlg.Controls.Add($urlLabel)
-        $scopeNote = New-Object System.Windows.Forms.Label
-        $scopeNote.Text = '対象は Google/Gemini（HTTPS 443）です。Devin は別の接続先で、この画面では受付・承認できません。'
-        $scopeNote.Location = New-Object System.Drawing.Point(12,94)
-        $scopeNote.Size = New-Object System.Drawing.Size(644,21)
-        $dlg.Controls.Add($scopeNote)
-        $d.List = New-Object System.Windows.Forms.ListView
-        $d.List.Location = New-Object System.Drawing.Point(12,149)
-        $d.List.Size = New-Object System.Drawing.Size(644,142)
-        $d.List.View = 'Details'
-        $d.List.FullRowSelect = $true
-        $d.List.MultiSelect = $false
-        $d.List.HideSelection = $false
-        foreach ($col in @(@('状態',112),@('アプリ（自己申告）',175),@('ID',150),@('期限 UTC',190))) { [void]$d.List.Columns.Add([string]$col[0],[int]$col[1]) }
-        $dlg.Controls.Add($d.List)
-        $d.List.Add_SelectedIndexChanged({ if ($script:McpDialog -and -not $script:McpDialog.Busy) { Update-McpDialogButtons } })
-        $d.Detail = New-Object System.Windows.Forms.TextBox
-        $d.Detail.Location = New-Object System.Drawing.Point(12,297)
-        $d.Detail.Size = New-Object System.Drawing.Size(644,105)
-        $d.Detail.Multiline = $true
-        $d.Detail.ReadOnly = $true
-        $d.Detail.ScrollBars = 'Vertical'
-        $dlg.Controls.Add($d.Detail)
-        $d.Status = New-Object System.Windows.Forms.Label
-        $d.Status.Location = New-Object System.Drawing.Point(12,441)
-        $d.Status.Size = New-Object System.Drawing.Size(644,33)
-        $d.Status.Text = 'Gemini の受付は開始後5分間有効。画面を閉じても期限まで継続します。'
-        $dlg.Controls.Add($d.Status)
-        foreach ($spec in @(
-            @('Apply','設定保存',330,12,105),
-            @('Open','Gemini 新規連携を受付',12,118,186),
-            @('CloseEnrollment','受付停止',204,118,110),
-            @('Refresh','一覧更新',320,118,110),
-            @('Approve','承認',12,407,105),
-            @('Deny','拒否',123,407,105),
-            @('Revoke','Grant 失効',234,407,120)
-        )) {
-            $b = New-Object System.Windows.Forms.Button
-            $b.Text = $spec[1]
-            $b.Location = New-Object System.Drawing.Point([int]$spec[2],[int]$spec[3])
-            $b.Size = New-Object System.Drawing.Size([int]$spec[4],28)
-            $b.Enabled = $false
-            $d.($spec[0]) = $b
-            $dlg.Controls.Add($b)
-        }
+    }
+    $d.Runtime = New-McpFormLabel '稼働状態: 確認中'
+    Add-McpFormRow $layout $d.Runtime
+    $d.Url = New-Object System.Windows.Forms.TextBox
+    $d.Url.ReadOnly = $true
+    $d.Url.Text = if ($Origin) { "$Origin/mcp" } else { 'Gemini 用の公開 URL 未確認' }
+    $d.Url.AccessibleName = "$provider 用の公開 URL"
+    Add-McpFormRow $layout $d.Url
+    $note = if ($DevinTarget) {
+        '1. クライアント ID がなければ作成し、Devin 用の設定をコピー。 2. 受付を開始し、Devin の個人用 MCP に登録してセットアップ。 3. 元の画面の Request ID・権限と照合してから承認。'
+    } else { '対象は Google/Gemini（HTTPS 443）です。Devin は別の接続先で、この画面では受付・承認できません。' }
+    $d.ScopeNote = New-McpFormLabel $note
+    Add-McpFormRow $layout $d.ScopeNote
+
+    $prepare = New-McpButtonRow
+    if ($DevinTarget) {
+        $d.Provision = Add-McpFormButton $prepare 'クライアント ID 作成'
+        $d.Provision.Add_Click({ Invoke-McpDialogAction 'provision-devin-files' })
+        $d.CopyConfig = Add-McpFormButton $prepare 'Devin 用設定をコピー'
+        $d.CopyConfig.Add_Click({ Invoke-McpDialogAction 'copy' })
+    } else {
+        $d.Apply = Add-McpFormButton $prepare '設定保存'
         $d.Apply.Add_Click({ Invoke-McpDialogAction 'apply' })
-        $d.Open.Add_Click({ Invoke-McpDialogAction 'open' })
-        $d.CloseEnrollment.Add_Click({ Invoke-McpDialogAction 'close' })
-        $d.Refresh.Add_Click({ Refresh-McpDialog })
-        $d.Approve.Add_Click({ Invoke-McpDialogAction 'approve' })
-        $d.Deny.Add_Click({ Invoke-McpDialogAction 'deny' })
-        $d.Revoke.Add_Click({ Invoke-McpDialogAction 'revoke' })
-        $close = New-Object System.Windows.Forms.Button
-        $close.Text = '閉じる'
-        $close.Location = New-Object System.Drawing.Point(551,407)
-        $close.Size = New-Object System.Drawing.Size(105,28)
-        $close.Add_Click({ if ($script:McpDialog -and -not $script:McpDialog.Busy) { $script:McpDialog.Form.Close() } })
-        $dlg.Controls.Add($close)
+    }
+    Add-McpFormRow $layout $prepare
+
+    $entry = New-McpButtonRow
+    $d.Open = Add-McpFormButton $entry $(if ($DevinTarget) { 'Devin 新規連携を受付' } else { 'Gemini 新規連携を受付' })
+    $d.Open.Add_Click({ Invoke-McpDialogAction 'open' })
+    $d.CloseEnrollment = Add-McpFormButton $entry '受付停止'
+    $d.CloseEnrollment.Add_Click({ Invoke-McpDialogAction 'close' })
+    $d.Refresh = Add-McpFormButton $entry '一覧更新'
+    $d.Refresh.Add_Click({ Refresh-McpDialog })
+    Add-McpFormRow $layout $entry
+
+    $d.List = New-Object System.Windows.Forms.ListView
+    $d.List.Height = 120
+    $d.List.View = 'Details'
+    $d.List.FullRowSelect = $true
+    $d.List.MultiSelect = $false
+    $d.List.HideSelection = $false
+    $d.List.AccessibleName = "$provider のリクエストと連携一覧"
+    foreach ($col in @(@('状態',112),@('アプリ（自己申告）',142),@('ID',120),@('期限 UTC',167))) { [void]$d.List.Columns.Add([string]$col[0],[int]$col[1]) }
+    $d.List.Add_SelectedIndexChanged({ if ($script:McpDialog -and -not $script:McpDialog.Busy) { Update-McpDialogButtons } })
+    Add-McpFormRow $layout $d.List
+
+    $d.Detail = New-Object System.Windows.Forms.TextBox
+    $d.Detail.Height = 110
+    $d.Detail.Multiline = $true
+    $d.Detail.ReadOnly = $true
+    $d.Detail.ScrollBars = 'Vertical'
+    $d.Detail.AccessibleName = '選択したリクエストの ID・Callback・権限'
+    Add-McpFormRow $layout $d.Detail
+
+    $decision = New-McpButtonRow
+    $d.Approve = Add-McpFormButton $decision '承認'
+    $d.Approve.Add_Click({ Invoke-McpDialogAction 'approve' })
+    $d.Deny = Add-McpFormButton $decision '拒否'
+    $d.Deny.Add_Click({ Invoke-McpDialogAction 'deny' })
+    $d.Revoke = Add-McpFormButton $decision 'Grant 失効'
+    $d.Revoke.Add_Click({ Invoke-McpDialogAction 'revoke' })
+    $d.Close = Add-McpFormButton $decision '閉じる'
+    $d.Close.Add_Click({ if ($script:McpDialog -and -not $script:McpDialog.Busy) { $script:McpDialog.Form.Close() } })
+    $layout.Form.CancelButton = $d.Close
+    Add-McpFormRow $layout $decision
+
+    $d.Status = New-McpFormLabel "$provider の受付は開始後5分間有効です。"
+    Add-McpFormRow $layout $d.Status
+    foreach ($button in @($d.Provision,$d.CopyConfig,$d.Apply,$d.Open,$d.CloseEnrollment,$d.Approve,$d.Deny,$d.Revoke)) {
+        if ($button) { $button.Enabled = $false }
+    }
+    Resize-McpScrollableForm $layout.Scroll
+    return $d
+}
+
+function Show-DevinMcpTargetPicker {
+    if ($script:McpDialog -or (Test-ServerActionBusy)) { return }
+    $layout = New-McpScrollableForm -Title 'pcagent — Devin MCP の管理対象' -Height 310
+    $picker = $layout.Form
+    $selected = $null
+    try {
+        Add-McpFormRow $layout (New-McpFormLabel '設定済みで稼働中の Devin 専用接続先を選択してください。サービスの作成や公開設定の変更は行いません。')
+        $list = New-Object System.Windows.Forms.ListBox
+        $list.Height = 108
+        $list.HorizontalScrollbar = $true
+        $list.AccessibleName = '検証済みの Devin 専用接続先'
+        $list.DisplayMember = 'Caption'
+        try {
+            foreach ($target in @(Get-PcagentDevinTargets)) {
+                $target | Add-Member -NotePropertyName Caption -NotePropertyValue "$($target.Origin)  [$($target.Listen)]"
+                [void]$list.Items.Add($target)
+            }
+        } catch { }
+        Add-McpFormRow $layout $list
+        if ($list.Items.Count -eq 0) { Add-McpFormRow $layout (New-McpFormLabel '稼働中の Devin 専用リスナーを確認できません。対象を構成した管理者に状態をご確認ください。') }
+        $row = New-McpButtonRow
+        $choose = Add-McpFormButton $row 'この接続先を管理'
+        $choose.Enabled = $false
+        $list.Add_SelectedIndexChanged({ $choose.Enabled = $list.SelectedIndex -ge 0 }.GetNewClosure())
+        $choose.DialogResult = 'OK'
+        $cancel = Add-McpFormButton $row 'キャンセル'
+        $cancel.DialogResult = 'Cancel'
+        $picker.CancelButton = $cancel
+        Add-McpFormRow $layout $row
+        Resize-McpScrollableForm $layout.Scroll
+        if ($picker.ShowDialog($form) -eq 'OK' -and $list.SelectedIndex -ge 0) { $selected = $list.SelectedItem }
+    } finally { $picker.Dispose() }
+    if ($selected) { Show-McpDialog -DevinTarget $selected }
+}
+
+function Show-McpDialog {
+    param($DevinTarget)
+    if ($script:McpDialog -or (Test-ServerActionBusy)) { return }
+    if ($DevinTarget) {
+        $d = New-McpDialogControls -Origin $DevinTarget.Origin -DataDir $DevinTarget.DataDir -DevinTarget $DevinTarget
+    } else {
+        $cfg = Get-PcagentConfig
+        $view = if ($script:LastSnapshot) { $script:LastSnapshot.Mcp } else { $null }
+        $origin = if ($view) { [string]$view.Origin } else { '' }
+        $d = New-McpDialogControls -Origin $origin -DataDir $cfg['DATA_DIR'] -Configured ($cfg['MCP_ENABLED'] -eq 'true')
+    }
+    $dlg = $d.Form
+    $timerMcp = New-Object System.Windows.Forms.Timer
+    $timerMcp.Interval = if ($DevinTarget) { 4000 } else { 2000 }
+    try {
+        $script:McpDialog = $d
         $dlg.Add_FormClosing({ param($sender,$e); if ($script:McpDialog -and $script:McpDialog.Busy) { $e.Cancel = $true } })
         $timerMcp.Add_Tick({ Refresh-McpDialog })
         Refresh-McpDialog
@@ -984,6 +1177,7 @@ function Show-McpDialog {
         $dlg.Dispose()
     }
 }
+
 
 # ================================================================ 初回チェック
 function Invoke-FirstRunIfNeeded {

@@ -259,3 +259,102 @@ func TestPersistentFreshStartupCreatesStore(t *testing.T) {
 	}
 	if _,e:=os.Stat(filepath.Join(h.dir,"oauth.json"));!os.IsNotExist(e){t.Fatal("missing live store recreated")}
 }
+
+func TestPersistentVerifiedDevinAdmin(t *testing.T) {
+	google := newPersistentHarness(t)
+	before := google.raw()
+	for _, args := range [][]string{{"status"}, {"open"}, {"close"}, {"list"}, {"provision-devin-files"}, {"approve", "req_fixture"}, {"revoke", "grant_fixture"}} {
+		if _, err := AdminPersistentForMode(origin, google.dir, "devin-files", args); err == nil {
+			t.Fatalf("Devin GUI %q accepted a Google store", args[0])
+		}
+	}
+	if !bytes.Equal(before, google.raw()) {
+		t.Fatal("a rejected action modified the Google store")
+	}
+
+	dir := filepath.Join(t.TempDir(), "devin")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := newPersistent(origin, dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	s.p.tools = []Tool{{Name: "fixture_read", RequiredScope: scope}}
+	h := &persistentHarness{t: t, dir: dir, s: s}
+	raw := h.raw()
+	admin := func(args ...string) string {
+		t.Helper()
+		out, err := AdminPersistentForMode(origin, dir, "devin-files", args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	status := func() map[string]any {
+		t.Helper()
+		var data map[string]any
+		if err := json.Unmarshal([]byte(admin("status")), &data); err != nil || len(data) != 4 ||
+			data["mode"] != "devin-files" || data["origin"] != origin {
+			t.Fatal("unexpected status response")
+		}
+		return data
+	}
+	if wrong := status(); wrong["client_id"] != "" || wrong["accepting"] != false || !bytes.Equal(raw, h.raw()) {
+		t.Fatal("new Devin fixture did not have a read-only closed status")
+	}
+	if _, err := AdminPersistentForMode("https://different.invalid:8443", dir, "devin-files", []string{"open"}); err == nil {
+		t.Fatal("Devin GUI accepted a different origin")
+	}
+	var clientData map[string]string
+	if err := json.Unmarshal([]byte(admin("provision-devin-files")), &clientData); err != nil {
+		t.Fatal(err)
+	}
+	clientID := clientData["client_id"]
+	if clientID == "" || status()["client_id"] != clientID {
+		t.Fatal("local client could not be read back")
+	}
+	admin("open")
+	if status()["accepting"] != true {
+		t.Fatal("Devin enrollment not opened")
+	}
+	h.request("POST", "/oauth/register", "{}", "application/json", "", 404)
+	verifier := strings.Repeat("a", 43)
+	sum := hash(verifier)
+	q := url.Values{
+		"client_id": {clientID}, "redirect_uri": {devinCallback}, "response_type": {"code"},
+		"scope": {scope}, "state": {"fixture-only-state"}, "resource": {origin + "/mcp"},
+		"code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])}, "code_challenge_method": {"S256"},
+	}
+	as := h.request("GET", "/oauth/authorize?"+q.Encode(), "", "", "", 303)
+	waitPath := as.Header().Get("Location")
+	var requests []map[string]string
+	if err := json.Unmarshal([]byte(admin("list")), &requests); err != nil || len(requests) != 1 ||
+		requests[0]["redirect_uri"] != devinCallback || requests[0]["scope"] != scope ||
+		requests[0]["client_id"] != clientID || requests[0]["request_id"] == "" {
+		t.Fatal("GUI did not receive a selectable, bound request")
+	}
+	h.request("GET", waitPath, "", "", "", 200)
+	admin("approve", requests[0]["request_id"])
+	admin("close")
+	cb := h.request("GET", waitPath, "", "", "", 302)
+	u, err := url.Parse(cb.Header().Get("Location"))
+	if err != nil || u.Scheme+"://"+u.Host+u.Path != devinCallback || u.Query().Get("state") != "fixture-only-state" {
+		t.Fatal("incorrect synthetic callback")
+	}
+	tokens := obj(t, h.exchange(url.Values{
+		"grant_type": {"authorization_code"}, "client_id": {clientID}, "redirect_uri": {devinCallback},
+		"code": {u.Query().Get("code")}, "code_verifier": {verifier}, "resource": {origin + "/mcp"},
+	}, 200))
+	h.call(tokens["access_token"].(string), 200)
+	var grants []map[string]string
+	if err := json.Unmarshal([]byte(admin("list")), &grants); err != nil || len(grants) != 1 || grants[0]["grant_id"] == "" {
+		t.Fatal("no grant to revoke")
+	}
+	admin("revoke", grants[0]["grant_id"])
+	h.call(tokens["access_token"].(string), 401)
+	if status()["accepting"] != false || !bytes.Equal(before, google.raw()) {
+		t.Fatal("closing/revocation changed the wrong store")
+	}
+}
