@@ -39,26 +39,32 @@ type diskState struct {
 	Access map[digest]token `json:"access"`
 	Refresh map[digest]token `json:"refresh"`
 	Spent map[digest]token `json:"spent_refresh"`
+	DevinFilesOnly bool `json:"devin_files_only,omitempty"`
 }
 
 func (p *Probe) snapshot() diskState {
-	return diskState{1,p.resource,p.openUntil,p.clients,p.pending,p.codes,p.grants,p.access,p.refresh,p.spent}
+	return diskState{1,p.resource,p.openUntil,p.clients,p.pending,p.codes,p.grants,p.access,p.refresh,p.spent,p.devinFilesStore}
 }
 func (p *Probe) restore(s diskState) {
-	p.openUntil=s.OpenUntil;p.clients=s.Clients;p.pending=s.Pending;p.codes=s.Codes;p.grants=s.Grants;p.access=s.Access;p.refresh=s.Refresh;p.spent=s.Spent
+	p.openUntil=s.OpenUntil;p.clients=s.Clients;p.pending=s.Pending;p.codes=s.Codes;p.grants=s.Grants;p.access=s.Access;p.refresh=s.Refresh;p.spent=s.Spent;p.devinFilesStore=s.DevinFilesOnly
 }
 func (s diskState) validate(resource string) error {
 	bad:=errors.New("invalid OAuth store schema or resource")
 	if s.Version!=1 || s.Resource!=resource || s.Clients==nil || s.Pending==nil || s.Codes==nil || s.Grants==nil || s.Access==nil || s.Refresh==nil || s.Spent==nil{return bad}
 	if len(s.Clients)>maxClients || len(s.Pending)>maxPending || len(s.Codes)>maxPending || len(s.Grants)>maxGrants || len(s.Access)>maxGrants || len(s.Refresh)>maxGrants || len(s.Spent)>maxSpent{return bad}
 	validScope:=func(v string)bool{n,ok:=normalizeScope(v,"");return ok && n==v}
+	devinFilesClients:=0
 	for id,c:=range s.Clients {
 		if !strings.HasPrefix(id,"cli_") || !validScope(c.Scope) || c.Created.IsZero() || len(c.Redirects)<1 || len(c.Redirects)>6 || len(c.Name)>120{return bad}
 		if c.Method!="none" && c.Method!="client_secret_basic" && c.Method!="client_secret_post"{return bad}
 		if (c.Method=="none")!=(c.Secret==digest{}){return bad}
-		if !c.validRedirectSet() || (c.isDevinProbe() && c.Scope!=scope){return bad}
+		if !c.validRedirectSet(){return bad}
+		if c.DevinFiles {
+			devinFilesClients++
+			if !s.DevinFilesOnly || devinFilesClients>1 || !c.isDevinProbe() || c.Scope!=allScopes || c.Method!="none"{return bad}
+		}else if s.DevinFilesOnly || (c.isDevinProbe() && c.Scope!=scope){return bad}
 	}
-	validBinding:=func(id,redirect,scope string,operations bool)bool{c,ok:=s.Clients[id];return ok && contains(c.Redirects,redirect) && validScope(scope) && scopeSubset(scope,c.Scope) && !(c.isDevinProbe() && operations)}
+	validBinding:=func(id,redirect,scope string,operations bool)bool{c,ok:=s.Clients[id];return ok && contains(c.Redirects,redirect) && validScope(scope) && scopeSubset(scope,c.Scope) && c.validOperations(operations)}
 	for k,q:=range s.Pending{
 		if k==(digest{}) || !strings.HasPrefix(q.ID,"req_") || !validBinding(q.Client,q.Redirect,q.Scope,q.Operations) || !challengePattern.MatchString(q.Challenge) || q.Expires.IsZero() || (q.Decision!="" && q.Decision!="approve" && q.Decision!="deny"){return bad}
 	}
@@ -67,7 +73,7 @@ func (s diskState) validate(resource string) error {
 	}
 	for id,g:=range s.Grants{
 		c,ok:=s.Clients[g.Client]
-		if !strings.HasPrefix(id,"grant_") || !ok || g.Resource!=resource || !validScope(g.Scope) || !scopeSubset(g.Scope,c.Scope) || (c.isDevinProbe() && g.Operations) || g.Expires.IsZero(){return bad}
+		if !strings.HasPrefix(id,"grant_") || !ok || g.Resource!=resource || !validScope(g.Scope) || !scopeSubset(g.Scope,c.Scope) || !c.validOperations(g.Operations) || g.Expires.IsZero(){return bad}
 	}
 	for _,m:=range []map[digest]token{s.Access,s.Refresh}{
 		for k,t:=range m{
@@ -169,6 +175,9 @@ func (s *Persistent) transact(allowCreate,server bool,fn func()) error {
 	if s.closed.Load(){return errors.New("MCP closed")}
 	unlock,err:=s.lock();if err!=nil{return err};defer unlock()
 	state,err:=s.load(allowCreate);if err!=nil{return err}
+	if (allowCreate || server) && state.DevinFilesOnly!=s.p.devinFilesOnly {
+		return errors.New("OAuth store mode does not match the listener")
+	}
 	before,err:=json.Marshal(state);if err!=nil{return err}
 	s.p.restore(state)
 	if server {
@@ -195,7 +204,12 @@ func (s *Persistent) transact(allowCreate,server bool,fn func()) error {
 // NewPersistent initializes or loads an origin-bound store and invalidates
 // unfinished browser transactions, but retains grants and refresh history.
 func NewPersistent(public,dir string)(*Persistent,error){
+	return newPersistent(public,dir,false)
+}
+func newPersistent(public,dir string,devinFilesOnly bool)(*Persistent,error){
 	s,err:=persistent(public,dir);if err!=nil{return nil,err}
+	s.p.devinFilesOnly=devinFilesOnly
+	s.p.devinFilesStore=devinFilesOnly
 	// Only one live HTTP server may own in-memory browser state for a store.
 	s.serverUnlock,err=lockFile(s.path+".server.lock")
 	if err!=nil{return nil,errors.New("OAuth server already running or lock unavailable")}
@@ -209,7 +223,7 @@ func NewPersistent(public,dir string)(*Persistent,error){
 }
 // NewPersistentWithTools enables an explicit, immutable tool catalog. Older
 // probe-only grants still cannot access the catalog; new consent is required.
-func NewPersistentWithTools(public,dir string,tools []Tool,invoke func(*http.Request,Invocation) Result,devinProbe bool)(*Persistent,error){
+func NewPersistentWithTools(public,dir string,tools []Tool,invoke func(*http.Request,Invocation) Result,devinProbe,devinFilesOnly bool)(*Persistent,error){
 	if len(tools)==0 || invoke==nil{return nil,errors.New("missing operation catalog")}
 	seen:=map[string]bool{"check_connection":true}
 	for _,tool:=range tools{
@@ -217,7 +231,7 @@ func NewPersistentWithTools(public,dir string,tools []Tool,invoke func(*http.Req
 		if tool.Name=="" || seen[tool.Name] || !ok || normalized!=tool.RequiredScope{return nil,errors.New("invalid operation catalog")}
 		seen[tool.Name]=true
 	}
-	s,err:=NewPersistent(public,dir);if err!=nil{return nil,err}
+	s,err:=newPersistent(public,dir,devinFilesOnly);if err!=nil{return nil,err}
 	s.p.tools=append([]Tool(nil),tools...)
 	s.p.devinProbe=devinProbe
 	s.invoke=invoke
@@ -232,11 +246,19 @@ func (s *Persistent) Close(){
 // AdminPersistent is local-only; it does not create a missing store, start a
 // server or publish an HTTP management route. IDs are non-secret identifiers.
 func AdminPersistent(public,dir string,args []string)(string,error){
-	if !((len(args)==1 && contains([]string{"open","close","list"},args[0])) || (len(args)==2 && contains([]string{"approve","deny","revoke"},args[0]))){return "",errors.New("usage: admin mcp --public-url HTTPS_ORIGIN [--data-dir DIR] open|close|list|approve ID|deny ID|revoke ID")}
+	if !((len(args)==1 && contains([]string{"open","close","list","provision-devin-files"},args[0])) || (len(args)==2 && contains([]string{"approve","deny","revoke"},args[0]))){return "",errors.New("usage: admin mcp --public-url HTTPS_ORIGIN [--data-dir DIR] open|close|list|provision-devin-files|approve ID|deny ID|revoke ID")}
 	s,err:=persistent(public,dir);if err!=nil{return "",err}
 	var result string
-	err=s.transact(false,false,func(){result=s.p.Command(args)})
+	var provisionErr error
+	err=s.transact(false,false,func(){
+		if args[0]=="provision-devin-files"{
+			result,provisionErr=s.p.provisionDevinFiles()
+			return
+		}
+		result=s.p.Command(args)
+	})
 	if err!=nil{return "",err}
+	if provisionErr!=nil{return "",provisionErr}
 	if result=="unknown grant" || result=="no such undecided request"{return "",errors.New(result)}
 	return result,nil
 }

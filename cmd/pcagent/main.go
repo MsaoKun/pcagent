@@ -104,6 +104,13 @@ func serveWithContext(ctx context.Context, args []string) error {
 	maxJobs := fs.Int("max-jobs", 4, "max concurrent exec jobs")
 	mcpURL := fs.String("mcp-public-url", "", "opt in to MCP remote operations at exact HTTPS origin; default disabled; local consent required")
 	mcpDevinProbe := fs.Bool("mcp-devin-probe", false, "accept the exact Devin Cloud callback for check_connection only; requires --mcp-public-url and local consent")
+	mcpDevinFiles := fs.Bool("mcp-devin-files", false, "dedicated pre-registered Devin file operations listener, no pcctl/command routes; requires separate storage")
+	var mcpProtectedDirs []string
+	fs.Func("mcp-protect-dir","existing protected directory to exclude in Devin file mode (repeatable)",func(v string)error{
+		if !filepath.IsAbs(v){return fmt.Errorf("protected directory must be absolute")}
+		mcpProtectedDirs=append(mcpProtectedDirs,v)
+		return nil
+	})
 	if runtime.GOOS != "windows" {
 		// Sensible defaults for local Linux testing.
 		fs.Lookup("data-dir").DefValue = "./pcagent-data"
@@ -126,6 +133,8 @@ func serveWithContext(ctx context.Context, args []string) error {
 		MaxConcurrent:  *maxJobs,
 		MCPPublicURL:   *mcpURL,
 		MCPDevinProbe:  *mcpDevinProbe,
+		MCPDevinFiles:  *mcpDevinFiles,
+		MCPProtectedDirs: mcpProtectedDirs,
 	})
 	if err != nil {
 		return err

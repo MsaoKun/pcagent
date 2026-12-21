@@ -87,7 +87,11 @@ func (h mcpHarness) enrollRedirect(redirect,sc,capability string)(at,cid,gid str
 	h.t.Helper()
 	h.admin("open")
 	c:=decodeObject(h.t,h.request("POST","/oauth/register",string(jsonBytes(h.t,map[string]any{"redirect_uris":[]string{redirect},"token_endpoint_auth_method":"client_secret_post"})),"application/json","",201).Body.Bytes())
-	cid=c["client_id"].(string);secret:=c["client_secret"].(string)
+	return h.approveClient(redirect,sc,capability,c["client_id"].(string),c["client_secret"].(string))
+}
+func (h mcpHarness) approveClient(redirect,sc,capability,cid,secret string)(at,clientID,gid string,refresh url.Values){
+	h.t.Helper()
+	clientID=cid
 	verifier:=strings.Repeat("a",43);hash:=sha256.Sum256([]byte(verifier))
 	q:=url.Values{"client_id":{cid},"redirect_uri":{redirect},"response_type":{"code"},"scope":{sc},"state":{"test-state"},"resource":{testMCPOrigin+"/mcp"},"code_challenge":{base64.RawURLEncoding.EncodeToString(hash[:])},"code_challenge_method":{"S256"}}
 	w:=h.request("GET","/oauth/authorize?"+q.Encode(),"","","",303);loc:=w.Header().Get("Location")

@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.22.x'
+          go-version: '1.24.x'
           cache: false
       - run: go test ./... -count=3
       - run: go vet ./...
@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.22.x'
+          go-version: '1.24.x'
           cache: false
       - name: OAuth MCP isolated probe tests
         run: go test ./internal/mcpprobe ./internal/server -run 'TestOAuth|TestLocalApproval|TestParallelRegistration|TestBrowserPreflight|TestDiscoveryCompatibility|TestDCRSix|TestScopeNegotiation|TestPersistent|TestMCP' -count=1
@@ -72,7 +72,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.22.x'
+          go-version: '1.24.x'
           cache: false
       - name: Build Windows amd64 executables and verify package
         shell: bash

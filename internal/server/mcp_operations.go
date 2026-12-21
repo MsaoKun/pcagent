@@ -45,9 +45,13 @@ func operations() []operation{
 		{tool("pc_cancel","Request cancellation of an existing pending or running job, using the existing process-tree cancellation.",writeScope,map[string]any{"job_id":jobID},[]string{"job_id"},false,true,true,false),"POST","/v1/jobs/",(*Server).handleJobsSub},
 	}
 }
-func operationTools()[]mcpprobe.Tool{
+func devinFileTool(name string)bool{
+	switch name{case "pc_ls","pc_read","pc_write":return true}
+	return false
+}
+func operationTools(filesOnly bool)[]mcpprobe.Tool{
 	out:=[]mcpprobe.Tool{}
-	for _,op:=range operations(){out=append(out,op.tool)}
+	for _,op:=range operations(){if !filesOnly || devinFileTool(op.tool.Name){out=append(out,op.tool)}}
 	return out
 }
 
@@ -81,6 +85,7 @@ func (s *Server) invokeMCP(source *http.Request,call mcpprobe.Invocation)mcpprob
 	// approved grant and matching scope have passed the OAuth transaction.
 	s.lifecycleMu.Lock();stopping:=s.stopping;s.lifecycleMu.Unlock()
 	if stopping{return mcpprobe.Result{Text:"server_stopping",IsError:true}}
+	if s.cfg.MCPDevinFiles && !devinFileTool(call.Name){return mcpprobe.Result{Text:"unknown_tool",IsError:true}}
 	for _,op:=range operations(){
 		if op.tool.Name!=call.Name{continue}
 		ca:=clientAddrFor(source);ca.GrantID=call.GrantID;ca.ClientID=call.ClientID

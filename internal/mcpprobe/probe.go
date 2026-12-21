@@ -42,7 +42,7 @@ const (
 var verifierPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
 var challengePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 
-type client struct { Secret digest; Method, Name, Scope string; Redirects []string; Created time.Time }
+type client struct { Secret digest; Method, Name, Scope string; Redirects []string; Created time.Time; DevinFiles bool `json:"devin_files,omitempty"` }
 type pending struct { ID, Client, Redirect, Challenge, Scope string; State string `json:"-"`; Expires time.Time; Decision string; Operations bool `json:"operations,omitempty"` }
 type code struct { Client, Redirect, Challenge, Request, Scope string; Expires time.Time; Operations bool `json:"operations,omitempty"` }
 type grant struct { Client, Scope, Resource string; Expires time.Time; Revoked bool; Operations bool `json:"operations,omitempty"` }
@@ -66,6 +66,8 @@ type Probe struct {
 	slots chan struct{}
 	tools []Tool // immutable, only configured on the integrated server
 	devinProbe bool // immutable; the exact Devin callback may only enroll for check_connection
+	devinFilesOnly bool // immutable; only clients provisioned by the local operator
+	devinFilesStore bool // persisted mode validated against the serving configuration
 }
 
 func New(public string, out io.Writer) (*Probe,error) {
@@ -99,7 +101,7 @@ func (p *Probe) prune() {
 	}
 	// Reclaim abandoned registrations without evicting any active grant.
 	for id,c:=range p.clients {
-		if n.Before(c.Created.Add(24*time.Hour)){continue}
+		if c.DevinFiles || n.Before(c.Created.Add(24*time.Hour)){continue}
 		used:=false
 		for _,q:=range p.pending{if q.Client==id{used=true}}
 		for _,q:=range p.codes{if q.Client==id{used=true}}
@@ -121,8 +123,8 @@ func (p *Probe) Command(v []string) string {
 		case "close":p.openUntil=time.Time{};p.event("enrollment","closed","","","");return "new enrollment closed"
 		case "list":
 			rows:=[]map[string]string{}
-			for _,q:=range p.pending {c:=p.clients[q.Client];rows=append(rows,map[string]string{"request_id":q.ID,"client_id":q.Client,"client_name_unverified":c.Name,"redirect_uri":q.Redirect,"scope":q.Scope,"capability":capabilityLabel(q.Operations),"decision":q.Decision,"expires":q.Expires.UTC().Format(time.RFC3339)})}
-			for id,g:=range p.grants {rows=append(rows,map[string]string{"grant_id":id,"client_id":g.Client,"client_name_unverified":p.clients[g.Client].Name,"scope":g.Scope,"capability":capabilityLabel(g.Operations),"revoked":fmt.Sprint(g.Revoked),"expires":g.Expires.UTC().Format(time.RFC3339)})}
+			for _,q:=range p.pending {c:=p.clients[q.Client];rows=append(rows,map[string]string{"request_id":q.ID,"client_id":q.Client,"client_name_unverified":c.Name,"redirect_uri":q.Redirect,"scope":q.Scope,"capability":c.capability(q.Operations),"decision":q.Decision,"expires":q.Expires.UTC().Format(time.RFC3339)})}
+			for id,g:=range p.grants {rows=append(rows,map[string]string{"grant_id":id,"client_id":g.Client,"client_name_unverified":p.clients[g.Client].Name,"scope":g.Scope,"capability":p.clients[g.Client].capability(g.Operations),"revoked":fmt.Sprint(g.Revoked),"expires":g.Expires.UTC().Format(time.RFC3339)})}
 			b,_:=json.Marshal(rows);return string(b)
 		}
 	}
@@ -174,8 +176,15 @@ func (p *Probe) ServeHTTP(w http.ResponseWriter,r *http.Request) {
 	case "/.well-known/oauth-authorization-server":
 		if r.Method!="GET"{method(w,"GET");return}
 		p.event("authorization_metadata","ok","","","")
-		writeJSON(w,200,map[string]any{"issuer":p.base,"authorization_endpoint":p.base+"/oauth/authorize","token_endpoint":p.base+"/oauth/token","registration_endpoint":p.base+"/oauth/register","response_types_supported":[]string{"code"},"grant_types_supported":[]string{"authorization_code","refresh_token"},"code_challenge_methods_supported":[]string{"S256"},"token_endpoint_auth_methods_supported":[]string{"client_secret_basic","client_secret_post","none"},"scopes_supported":[]string{scope,writeScope}})
+		metadata:=map[string]any{"issuer":p.base,"authorization_endpoint":p.base+"/oauth/authorize","token_endpoint":p.base+"/oauth/token","response_types_supported":[]string{"code"},"grant_types_supported":[]string{"authorization_code","refresh_token"},"code_challenge_methods_supported":[]string{"S256"},"token_endpoint_auth_methods_supported":[]string{"client_secret_basic","client_secret_post","none"},"scopes_supported":[]string{scope,writeScope}}
+		if p.devinFilesOnly {
+			metadata["token_endpoint_auth_methods_supported"]=[]string{"none"}
+		}else{
+			metadata["registration_endpoint"]=p.base+"/oauth/register"
+		}
+		writeJSON(w,200,metadata)
 	case "/oauth/register":
+		if p.devinFilesOnly {fail(w,404,"not_found");return}
 		if r.Method!="POST"{method(w,"POST");return};p.register(w,r)
 	case "/oauth/authorize":
 		if r.Method!="GET"{method(w,"GET");return};p.authorize(w,r)
@@ -218,7 +227,38 @@ func (c client) validRedirectSet() bool {
 }
 
 func (p *Probe) clientEnabled(c client) bool {
-	return !c.isDevinProbe() || p.devinProbe
+	if p.devinFilesOnly {
+		return c.DevinFiles && c.isDevinProbe()
+	}
+	return !c.DevinFiles && (!c.isDevinProbe() || p.devinProbe)
+}
+func (c client) capability(operations bool) string {
+	if c.DevinFiles && operations {
+		return "pcagent file operations only: list directories, read and write files; no delete, commands or jobs"
+	}
+	return capabilityLabel(operations)
+}
+func (c client) validOperations(operations bool) bool {
+	if !c.isDevinProbe() {
+		return !c.DevinFiles
+	}
+	return operations == c.DevinFiles
+}
+func (p *Probe) provisionDevinFiles() (string,error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.devinFilesStore{return "",fmt.Errorf("provision requires an isolated Devin files store")}
+	p.prune()
+	for _,c:=range p.clients{
+		if c.DevinFiles{return "",fmt.Errorf("a Devin file client is already provisioned")}
+	}
+	if len(p.clients)>=maxClients{return "",fmt.Errorf("OAuth client store is full")}
+	id,err:=random("cli_")
+	if err!=nil{return "",err}
+	p.clients[id]=client{Method:"none",Name:"Devin files (local enrollment)",Scope:allScopes,Redirects:[]string{devinCallback},Created:p.now(),DevinFiles:true}
+	p.event("local_devin_files","provisioned",id,"","")
+	b,err:=json.Marshal(map[string]string{"client_id":id,"redirect_uri":devinCallback,"scope":allScopes})
+	return string(b),err
 }
 
 func mediaType(r *http.Request,expected string) bool {m,_,e:=mime.ParseMediaType(r.Header.Get("Content-Type"));return e==nil && m==expected}
@@ -290,7 +330,7 @@ func (p *Probe) authorize(w http.ResponseWriter,r *http.Request) {
 	if !p.now().Before(p.openUntil) || len(p.pending)>=maxPending{p.event("authorize","closed_or_full",cid,"","");fail(w,429,"registration_closed");return}
 	ticket,err:=random("wait_");if err!=nil{fail(w,500,"server_error");return}
 	id,err:=random("req_");if err!=nil{fail(w,500,"server_error");return}
-	p.pending[hash(ticket)]=pending{ID:id,Client:cid,Redirect:q.Get("redirect_uri"),State:q.Get("state"),Challenge:q.Get("code_challenge"),Scope:requested,Expires:p.now().Add(5*time.Minute),Operations:len(p.tools)>0 && !c.isDevinProbe()}
+	p.pending[hash(ticket)]=pending{ID:id,Client:cid,Redirect:q.Get("redirect_uri"),State:q.Get("state"),Challenge:q.Get("code_challenge"),Scope:requested,Expires:p.now().Add(5*time.Minute),Operations:len(p.tools)>0 && (!c.isDevinProbe() || c.DevinFiles)}
 	p.event("authorize","pending",cid,id,"")
 	http.Redirect(w,r,"/oauth/wait/"+ticket,http.StatusSeeOther)
 }
@@ -300,7 +340,7 @@ func (p *Probe) wait(w http.ResponseWriter,ticket string) {
 	if !ok || !known || !p.clientEnabled(c){fail(w,410,"request_expired");return}
 	if q.Decision==""{
 		w.Header().Set("Content-Type","text/html; charset=utf-8")
-		fmt.Fprintf(w,`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="2"><title>pcagent approval</title></head><body><h1>Waiting for local approval</h1><p>Confirm this request ID in the pcagent local console:</p><p>%s</p><p>Requested scope: %s</p><p>%s</p><p>No credentials are entered on this page.</p></body></html>`,html.EscapeString(q.ID),html.EscapeString(q.Scope),html.EscapeString(capabilityLabel(q.Operations)));return
+		fmt.Fprintf(w,`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="2"><title>pcagent approval</title></head><body><h1>Waiting for local approval</h1><p>Confirm this request ID in the pcagent local console:</p><p>%s</p><p>Requested scope: %s</p><p>%s</p><p>No credentials are entered on this page.</p></body></html>`,html.EscapeString(q.ID),html.EscapeString(q.Scope),html.EscapeString(c.capability(q.Operations)));return
 	}
 	dest,_:=url.Parse(q.Redirect)
 	values:=dest.Query();values.Set("state",q.State)
