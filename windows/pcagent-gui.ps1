@@ -508,19 +508,7 @@ function Start-StatusWorker {
             $result = $null
             try {
                 switch ($action) {
-                    'start' {
-                        $info = Read-KeyInfo
-                        if (-not $info['CREDENTIAL_ID']) { $result = [pscustomobject]@{ Ok=$false; Message='先に鍵をリンクまたは初期設定してください' } }
-                        else {
-                            $cfg = Get-PcagentConfig
-                            $probe = Get-PcagentFolderLink -Config $cfg
-                            if ($probe.Ok -and $probe.State -eq 'registered' -and $probe.KeyId -eq $info['CREDENTIAL_ID']) {
-                                $result = Start-PcagentServer -KeepFunnelOff
-                                if ($result.Ok -and (Test-PcagentKeyConnection -KeyDirectory $cfg['KEY_FOLDER'] -Config $cfg -ExpectedKeyId $probe.KeyId).Verified) { $result = Start-PcagentServer }
-                                elseif ($result.Ok) { $result = [pscustomobject]@{ Ok=$false; Message='起動後の鍵認証に失敗しました。Funnel は公開しません' } }
-                            } else { $result = Start-PcagentServer }
-                        }
-                    }
+                    'start' { $result = Start-PcagentGuiServer }
                     'link' { $result = Invoke-PcagentFolderRelink -Folder $folder -ExpiresDate $expiry -CommonPath $common -AllowLegacy:$legacy -ExpectedId $expected }
                     'stop'  { $result = Invoke-PcagentStopProcess -CommonPath $common }
                 }
@@ -591,6 +579,8 @@ function Update-StatusView {
         $form.Text = 'pcagent — ID: ' + $Snapshot.ServerId.Substring(0,12)
     }
     Update-McpIndicator
+    $btnStart.Text = '起動'
+    $btnStop.Text = '停止'
     if ($null -eq $Snapshot) {
         $lblServer.Text = '不明（状態取得失敗）'
         $lblFunnel.Text = '不明'
@@ -614,6 +604,9 @@ function Update-StatusView {
     }
     $startEnabled = ($rt.Stopped -or ($rt.Running -and $Snapshot.Funnel -eq 'off')) -and $Snapshot.Funnel -in @('on','off')
     $stopEnabled = -not ($rt.Stopped -and $Snapshot.Funnel -eq 'off')
+    # Mixed states offer two real choices, not contradictory server states.
+    if ($rt.Stopped -and $Snapshot.Funnel -eq 'on') { $btnStop.Text = '公開解除' }
+    elseif ($rt.Running -and $Snapshot.Funnel -eq 'off') { $btnStart.Text = '公開を再開' }
     # Enable the destination before disabling the focused button. For a
     # completed stop, explicitly select Start (or Copy if Start unavailable).
     if ($startEnabled) { $btnStart.Enabled = $true }

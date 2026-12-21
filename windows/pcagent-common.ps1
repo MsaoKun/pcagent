@@ -389,6 +389,7 @@ function Convert-FunnelState {
 }
 
 function Get-TailscaleFunnelState {
+    param([switch]$RequireJson)
     $ts = Get-Command tailscale.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $ts) { return 'unknown' }
     try {
@@ -398,6 +399,7 @@ function Get-TailscaleFunnelState {
             $state = Convert-FunnelState -Json $r.Output -Listen $listen
             if ($state -ne 'unknown') { return $state }
         }
+        if ($RequireJson) { return 'unknown' }
         # Compatibility fallback: no configuration, or an unambiguous single
         # public root route to this listener. Otherwise fail closed.
         $r = Invoke-Captured -FilePath $ts.Source -ArgumentList @('funnel','status') -TimeoutMs 4000
@@ -584,12 +586,43 @@ function Wait-PcagentRuntime {
     return $state
 }
 
+# Explicit GUI Start (not the status poll or merely opening the GUI).
+function Start-PcagentGuiServer {
+    $info = Read-KeyInfo
+    if (-not $info['CREDENTIAL_ID']) { return [pscustomobject]@{ Ok=$false; Message='先に鍵をリンクまたは初期設定してください' } }
+    $cfg = Get-PcagentConfig
+    $probe = Get-PcagentFolderLink -Config $cfg
+    if ($probe.Ok -and $probe.State -eq 'registered' -and $probe.KeyId -eq $info['CREDENTIAL_ID']) {
+        $local = Start-PcagentServer -KeepFunnelOff -RecoverStaleFunnel
+        if (-not $local.Ok) { return $local }
+        if (-not (Test-PcagentKeyConnection -KeyDirectory $cfg['KEY_FOLDER'] -Config $cfg -ExpectedKeyId $probe.KeyId).Verified) {
+            return [pscustomobject]@{ Ok=$false; Message='起動後の鍵認証に失敗しました。Funnel は公開しません' }
+        }
+    }
+    return (Start-PcagentServer)
+}
+
 function Start-PcagentServer {
-    param([switch]$KeepFunnelOff)
+    param([switch]$KeepFunnelOff, [switch]$RecoverStaleFunnel)
     $cfg = Get-PcagentConfig
     $pcagent = Get-ExePath 'pcagent.exe'
     $state = Get-PcagentRuntimeState
     $funnel = Get-TailscaleFunnelState
+    if ($RecoverStaleFunnel -and $KeepFunnelOff -and $state.Stopped -and $funnel -eq 'on') {
+        # --bg may survive reboot without its local backend. Never start a
+        # linked server behind that route before authenticating it locally.
+        # Do not run Stop-PcagentServer: this recovery must never kill a PID.
+        $ts = Get-Command tailscale.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $ts -or (Get-TailscaleFunnelState -RequireJson) -ne 'on' -or -not (Get-PcagentRuntimeState).Stopped) {
+            return [pscustomobject]@{ Ok=$false; Message='pcagent 専用の Funnel とサーバー停止を再確認できません。変更しません' }
+        }
+        $off = Invoke-Captured -FilePath $ts.Source -ArgumentList @('funnel','--https=443','off')
+        $funnel = Get-TailscaleFunnelState -RequireJson
+        $state = Get-PcagentRuntimeState
+        if ($off.ExitCode -ne 0 -or $funnel -ne 'off' -or -not $state.Stopped) {
+            return [pscustomobject]@{ Ok=$false; Message='残存する Funnel の公開解除とサーバー停止を確認できないため起動しません' }
+        }
+    }
     if ($funnel -in @('unknown','occupied') -or ($KeepFunnelOff -and $funnel -ne 'off')) { return [pscustomobject]@{ Ok = $false; Message = 'Funnel 443 の状態が不明、または期待した状態ではありません' } }
     $wasRunning = $state.Running
     if (-not $state.Running) {
