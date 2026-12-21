@@ -96,14 +96,22 @@ try {
     $snapshot = [pscustomobject]@{ ServerId=''; Url=''; Funnel='on'; Connections=@(); Mcp=$null
         Runtime=[pscustomobject]@{ Stopped=$true; Running=$false; ProcessIds=@(); Port='closed' } }
     Update-StatusView $snapshot
-    Assert-True ($btnStart.Enabled -and $btnStart.Text -eq '起動' -and $btnStop.Enabled -and $btnStop.Text -eq '公開解除') 'residual route offers start or unpublish'
+    Assert-True ($btnStart.Enabled -and $btnStart.Text -eq '起動' -and $btnStop.Enabled -and $btnStop.Text -eq '公開解除' -and $btnStop.Tag -eq 'unpublish') 'residual route offers start or unpublish'
+    # Dispatch the actual displayed button's Click without showing the form.
+    & {
+        function Request-ServerAction($Action) { $script:guiClickedAction = $Action }
+        $script:guiClickedAction = ''
+        $click = [System.Windows.Forms.Button].GetMethod('OnClick', [Reflection.BindingFlags]'NonPublic,Instance')
+        [void]$click.Invoke($btnStop, @([EventArgs]::Empty))
+        Assert-True ($script:guiClickedAction -eq 'unpublish') 'stale route button dispatches only unpublish'
+    }
     $snapshot.Funnel = 'off'
     Update-StatusView $snapshot
-    Assert-True ($btnStart.Enabled -and -not $btnStop.Enabled -and $btnStop.Text -eq '停止') 'clean stop offers start only'
+    Assert-True ($btnStart.Enabled -and -not $btnStop.Enabled -and $btnStop.Text -eq '停止' -and $btnStop.Tag -eq 'stop') 'clean stop offers start only'
     $snapshot.Runtime.Stopped = $false
     $snapshot.Runtime.Running = $true
     Update-StatusView $snapshot
-    Assert-True ($btnStart.Enabled -and $btnStart.Text -eq '公開を再開' -and $btnStop.Enabled) 'local-only server offers publish or stop'
+    Assert-True ($btnStart.Enabled -and $btnStart.Text -eq '起動' -and $btnStop.Enabled) 'local-only server offers publish or stop'
     $snapshot.Funnel = 'on'
     Update-StatusView $snapshot
     Assert-True (-not $btnStart.Enabled -and $btnStart.Text -eq '起動' -and $btnStop.Enabled) 'healthy server offers stop only'

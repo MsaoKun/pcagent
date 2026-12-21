@@ -586,6 +586,20 @@ function Wait-PcagentRuntime {
     return $state
 }
 
+# --bg can survive reboot without a local backend. The GUI exposes this as
+# a distinct action: never delegate to full Stop or terminate any process.
+function Disable-PcagentStaleFunnel {
+    $ts = Get-Command tailscale.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $ts -or (Get-TailscaleFunnelState -RequireJson) -ne 'on' -or -not (Get-PcagentRuntimeState).Stopped) {
+        return [pscustomobject]@{ Ok=$false; Message='pcagent 専用の Funnel とサーバー停止を再確認できません。変更しません' }
+    }
+    $off = Invoke-Captured -FilePath $ts.Source -ArgumentList @('funnel','--https=443','off')
+    if ($off.ExitCode -ne 0 -or (Get-TailscaleFunnelState -RequireJson) -ne 'off' -or -not (Get-PcagentRuntimeState).Stopped) {
+        return [pscustomobject]@{ Ok=$false; Message='Funnel の公開解除とサーバー停止を確認できません' }
+    }
+    return [pscustomobject]@{ Ok=$true; Message='残存していた Funnel の公開解除を確認しました' }
+}
+
 # Explicit GUI Start (not the status poll or merely opening the GUI).
 function Start-PcagentGuiServer {
     $info = Read-KeyInfo
@@ -609,19 +623,9 @@ function Start-PcagentServer {
     $state = Get-PcagentRuntimeState
     $funnel = Get-TailscaleFunnelState
     if ($RecoverStaleFunnel -and $KeepFunnelOff -and $state.Stopped -and $funnel -eq 'on') {
-        # --bg may survive reboot without its local backend. Never start a
-        # linked server behind that route before authenticating it locally.
-        # Do not run Stop-PcagentServer: this recovery must never kill a PID.
-        $ts = Get-Command tailscale.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (-not $ts -or (Get-TailscaleFunnelState -RequireJson) -ne 'on' -or -not (Get-PcagentRuntimeState).Stopped) {
-            return [pscustomobject]@{ Ok=$false; Message='pcagent 専用の Funnel とサーバー停止を再確認できません。変更しません' }
-        }
-        $off = Invoke-Captured -FilePath $ts.Source -ArgumentList @('funnel','--https=443','off')
-        $funnel = Get-TailscaleFunnelState -RequireJson
-        $state = Get-PcagentRuntimeState
-        if ($off.ExitCode -ne 0 -or $funnel -ne 'off' -or -not $state.Stopped) {
-            return [pscustomobject]@{ Ok=$false; Message='残存する Funnel の公開解除とサーバー停止を確認できないため起動しません' }
-        }
+        $cleared = Disable-PcagentStaleFunnel
+        if (-not $cleared.Ok) { return $cleared }
+        $funnel = 'off'
     }
     if ($funnel -in @('unknown','occupied') -or ($KeepFunnelOff -and $funnel -ne 'off')) { return [pscustomobject]@{ Ok = $false; Message = 'Funnel 443 の状態が不明、または期待した状態ではありません' } }
     $wasRunning = $state.Running

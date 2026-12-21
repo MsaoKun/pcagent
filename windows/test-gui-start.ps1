@@ -67,23 +67,24 @@ function Invoke-Captured {
     }
     return [pscustomobject]@{ ExitCode=$exit; Output=$out; Error='' }
 }
+function Invoke-PcagentStopProcess { Trace 'FULL-STOP'; throw 'unpublish must not enter full stop' }
 function Get-PcagentSnapshot { return [pscustomobject]@{ Runtime=(Get-PcagentRuntimeState); Funnel=(Get-TailscaleFunnelState) } }
 '@
     [IO.File]::WriteAllText($script:CommonPath, ". '$common'`n$mocks", (New-Object Text.UTF8Encoding($true)))
-    function Check-Start($Local, $Funnel, $Auth, $OffResult, $Success, $Trace) {
+    function Check-Start($Local, $Funnel, $Auth, $OffResult, $Success, $Trace, $Action='start') {
         $state = @{ local=$Local; funnel=$Funnel; auth=$Auth; offResult=$OffResult }
         [IO.File]::WriteAllText((Join-Path $root 'case.json'), ($state | ConvertTo-Json))
         $traceFile = Join-Path $root 'trace.txt'
         [IO.File]::WriteAllText($traceFile, '')
         $script:Worker = $null
-        Start-StatusWorker 'start'
+        Start-StatusWorker $Action
         $w = $script:Worker
         try {
             if (-not $w.Async.AsyncWaitHandle.WaitOne(10000)) { $w.Pipeline.Stop(); throw 'worker timed out' }
             $rows = @($w.Pipeline.EndInvoke($w.Async))
             $actual = [IO.File]::ReadAllLines($traceFile) -join ','
             if ($rows.Count -ne 1 -or $null -eq $rows[0].Result -or $rows[0].Result.Ok -ne $Success -or $actual -cne $Trace) {
-                throw "start($Local,$Funnel,$Auth,$OffResult): ok=$($rows[0].Result.Ok), trace=[$actual], message=$($rows[0].Result.Message); expected ok=$Success, trace=[$Trace]"
+                throw "$Action($Local,$Funnel,$Auth,$OffResult): ok=$($rows[0].Result.Ok), trace=[$actual], message=$($rows[0].Result.Message); expected ok=$Success, trace=[$Trace]"
             }
         } finally { $w.Pipeline.Dispose(); $script:Worker = $null }
     }
@@ -98,7 +99,12 @@ function Get-PcagentSnapshot { return [pscustomobject]@{ Runtime=(Get-PcagentRun
     Check-Start running on       $true  ok    $false ''
     Check-Start stopped on       $true  error $false 'off'
     Check-Start stopped on       $true  stuck $false 'off'
-    Write-Host 'GUI Start worker: all 11 startup and failure cases passed'
+    # The GUI rendered "公開解除" when stopped. A resident executor may have
+    # started since. A stale click must never dispatch full stop or unpublish.
+    Check-Start running on       $true ok $false '' 'unpublish'
+    Check-Start stopped occupied $true ok $false '' 'unpublish'
+    Check-Start stopped on       $true ok $true 'off' 'unpublish'
+    Write-Host 'GUI worker: all 11 startup and 3 unpublish cases passed'
 } finally {
     [IO.Directory]::Delete($root, $true)
 }
