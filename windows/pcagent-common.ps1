@@ -430,7 +430,8 @@ function Get-FunnelUrl {
 
 
 # ---------------------------------------------------------------- MCP (local administration only)
-# OAuth issuer must be the machine's actual Funnel HTTPS/443 origin, not a
+# The GUI manages Google/Gemini only. Its OAuth issuer must be the machine's
+# actual Funnel HTTPS/443 origin, not a
 # manually overridden handoff URL. Never use a path or silently change ports.
 function Get-PcagentMcpOrigin {
     param([string]$Url = (Get-FunnelUrl -Actual))
@@ -473,6 +474,7 @@ function Get-PcagentMcpView {
                     $n = $reader.ReadBlock($buf, 0, $buf.Length)
                     if ($n -gt 0 -and $n -lt $buf.Length) {
                         $doc = (-join $buf[0..($n-1)]) | ConvertFrom-Json
+                        # A dedicated Devin listener has no dynamic registration endpoint.
                         if ($doc.issuer -ceq $Origin -and $doc.registration_endpoint -ceq "$Origin/oauth/register") { $state = 'on' }
                     }
                 } finally { $reader.Dispose() }

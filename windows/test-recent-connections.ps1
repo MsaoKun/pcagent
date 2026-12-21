@@ -89,6 +89,8 @@ function Read-KeyInfo { return @{ CREDENTIAL_ID='synthetic'; EXPIRES='2027-12-06
 $form = $null
 try {
     . ([scriptblock]::Create($prefix))
+    Assert-True ($btnMcp.Text -ceq 'Gemini MCP 管理' -and $lblMcp.Text -like 'Gemini MCP:*') 'main screen clearly labels the managed Gemini instance'
+    Assert-True ($gui -match 'Google/Gemini（HTTPS 443）.+Devin は別の接続先' -and $gui -match 'Gemini 新規連携を受付') 'modal identifies the HTTPS 443 scope before enrollment'
     Assert-True ($form.AutoScroll -and $form.FormBorderStyle -eq 'Sizable') 'resize and scrolling preserved'
     Assert-True ($form.ClientSize.Height -eq ($lblStatus.Bottom + 10) -and $form.ClientSize.Height -lt 716) 'compact initial height and bottom margin'
     Assert-True ($lblStatus.Height -eq (2 * $lblStatus.Font.Height + 2) -and $lblStatus.AutoEllipsis) 'bounded two-line status'
@@ -144,6 +146,7 @@ try {
     $mcpTestForm = New-Object System.Windows.Forms.Form
     try {
         $script:McpTestOrigin = 'https://node.tail.ts.net'
+        $script:McpMachineOrigin = $script:McpTestOrigin
         $script:McpTestCalls = @()
         $script:McpTestListFails = $false
         $script:McpTestOutput = '[]'
@@ -154,13 +157,13 @@ try {
             param($FilePath,$ArgumentList,$TimeoutMs,[switch]$Utf8Output)
             $action = $ArgumentList[6]
             $script:McpTestCalls += $action
-            if ($ArgumentList[5] -cne $script:McpTestOrigin) { throw 'wrong origin' }
+            if ([IO.Path]::GetFileName($FilePath) -cne 'pcagent.exe' -or $ArgumentList[3] -cne $mcpTestDir -or $ArgumentList[5] -cne $script:McpTestOrigin) { throw 'wrong executable, store, or origin' }
             if ($action -eq 'list' -and $script:McpTestListFails) { return [pscustomobject]@{ ExitCode=1; Output=''; Error='synthetic store unavailable' } }
             if ($action -eq 'list') { return [pscustomobject]@{ ExitCode=0; Output=$script:McpTestOutput; Error='' } }
             if ($action -eq 'open') { return [pscustomobject]@{ ExitCode=0; Output='registration open'; Error='' } }
             throw 'unexpected action'
         }
-        function Get-PcagentMcpOrigin { return $script:McpTestOrigin }
+        function Get-FunnelUrl { param([switch]$Actual); return $script:McpMachineOrigin + '/' }
         function Get-PcagentMcpView { param($Config,$Runtime,$Origin); return $script:LastSnapshot.Mcp }
         $script:Worker = $null
         $script:PendingAction = ''
@@ -182,7 +185,14 @@ try {
         Assert-True (-not $d.Approve.Enabled -and -not $d.Deny.Enabled -and -not $d.Revoke.Enabled) 'empty list cannot approve deny or revoke'
         Invoke-McpDialogAction 'open'
         Assert-True (($script:McpTestCalls -join ',') -eq 'list,open,list') 'first enrollment uses existing local admin command'
-        Assert-True ($d.Status.Text -match '5分間') 'first enrollment success shown'
+        Assert-True ($d.Status.Text -match 'Gemini.+5分間' -and $d.Status.Text.Contains('Devin の受付は変わりません')) 'first enrollment confirms exact scope'
+        $script:McpMachineOrigin = 'https://node.tail.ts.net:8443'
+        $script:LastSnapshot.Mcp = [pscustomobject]@{ State='unknown'; Origin=$script:McpMachineOrigin }
+        $callsBeforeDrift = $script:McpTestCalls.Count
+        Invoke-McpDialogAction 'open'
+        Assert-True ($script:McpTestCalls.Count -eq $callsBeforeDrift -and -not $d.Open.Enabled -and $d.Status.Text -match '^確認失敗:') 'stale Gemini action cannot open a distinct listener'
+        $script:McpMachineOrigin = $script:McpTestOrigin
+        $script:LastSnapshot.Mcp = [pscustomobject]@{ State='on'; Origin=$script:McpTestOrigin }
         $script:McpTestListFails = $true
         Refresh-McpDialog
         Assert-True (-not $d.ListValid -and -not $d.Open.Enabled -and -not $d.CloseEnrollment.Enabled -and $d.Status.Text -match '^確認失敗:') 'missing or corrupt store error fails closed'
