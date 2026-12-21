@@ -7,13 +7,19 @@
 
 ## 起動と一度限りの接続
 
-1. 専用のインストール先・データ領域を準備し、アクセス権を管理者・実行アカウントに限ります。既存 pcagent のフォルダを指定しません。本番と異なるHTTPSオリジン・ループバックポートを使います。
-2. `pcagent serve --listen 127.0.0.1:<port> --install-dir <devin-install> --data-dir <devin-data> --mcp-public-url <https-origin> --mcp-devin-files --mcp-protect-dir <existing-pcagent-install>` を起動します。既存データ領域が既存のインストール先の外にあるときは、もう一度 `--mcp-protect-dir <existing-pcagent-data>` も指定します。`--mcp-devin-files` 自体はHTTPSを公開しません。起動設定はOSの通常の方法でこの別プロセスに限定します。
-3. `pcagent admin mcp --data-dir <devin-data> --public-url <https-origin> provision-devin-files` を実行します。専用データ領域にのみ1件のクライアントIDが作成されます。公開APIから登録する必要はありません。
+1. Windowsでは管理者として起動せず、通常のユーザー権限で動かします。検証済みの配布バイナリを別のインストール先にコピーし、**`pcagent-devin-files.exe`** とします。既存の `pcagent.exe` と別のプロセス名なので、既存画面の起動・停止判定に混ざりません。専用データ領域を事前に作り、実行アカウントと信頼する管理者だけが読み書きできるようにします。起動時に、非昇格、専用バイナリ／ディレクトリ、資格ファイル、既存の保護先のWindows ACLを確認し、検証できなければ公開しないでください。通常のファイルは権限の範囲で複数の作業フォルダを横断して読み書きできます。
+2. `pcagent-devin-files.exe serve --listen 127.0.0.1:<port> --install-dir <devin-install> --data-dir <devin-data> --mcp-public-url <https-origin> --mcp-devin-files --mcp-protect-dir <existing-pcagent-install>` を起動します。既存データ領域が既存のインストール先の外にあるときは、もう一度 `--mcp-protect-dir <existing-pcagent-data>` も指定します。追加の鍵保存先・同期先が別に設定されていれば、それぞれも `--mcp-protect-dir` で保護します。`--mcp-devin-files` 自体はHTTPSを公開しません。起動設定はOSの通常の方法でこの別プロセスに限定します。
+3. `pcagent-devin-files.exe admin mcp --data-dir <devin-data> --public-url <https-origin> provision-devin-files` を実行します。専用データ領域にのみ1件のクライアントIDが作成されます。公開APIから登録する必要はありません。
 4. Devin Customize の既存の個人用行で、HTTP URLを `<https-origin>/mcp` にし、OAuthクライアントIDに上記の公開ID、スコープに `mcp:read mcp:write` を指定します。Plugin JSONなら `oauthClientId` と `oauthScopes: ["mcp:read", "mcp:write"]` を使用します。
 5. `admin mcp` の `open` で認可を短時間だけ受け付け、元のブラウザと `list` の Request ID・固定コールバック・ファイル操作専用であることを照合して `approve ID` を実行します。直後に `close` を実行します。利用停止は `revoke ID` で失効し、この専用プロセス・公開ルートだけを停止します。既存Googleのデータや公開設定は変更しません。
 
+## 継続運用と再認可
+
+常設とはプロセスと専用HTTPSを継続稼働させる設定のことで、期限のない資格情報を意味しません。既存のアクセス資格は最長1時間、更新資格は更新の都度最大30日（ローテーション必須）、Grantは絶対上限90日です。更新履歴は台帳全体で1,024件までで、上限や期限に達した場合は止まって再認可が必要です。1件を毎時更新した場合、履歴上限に約43日で達することがあります。永続的な再認可なしの利用は保証しません。ローカルで同じ専用クライアントを再認可し、不要なGrantは失効してください。制限を回避するために台帳の過去版を戻したり、管理者権限で動かしたりしないでください。
+
 ## 検証と制限
+
+読み取りと一覧はプロトコルの既存の1 MiB予算を使います。収まらない場合は途中の内容を返さずエラーになります。書き込みは同じディレクトリの一時ファイルに全量を保存・同期してから置換します。Windowsの置換では元のファイルのアクセス制御を無視するオプションを使いません。置換に失敗し復元も確認できない場合は、元データの復旧用ファイルを残して理由を返します。
 
 試験では専用OAuthフロー、任意の正常な一時ファイルの一覧・作成・読み書き、既存保護領域の維持、別名経由の保護、禁止ツール、直接REST、公開DCR、他方のOAuth資格、再起動・更新後の権限を確認します。既存の公開DCR方式は実Devinで `invalid_scope` を返しましたが、固定クライアントIDと明示スコープを使う方式でOAuthと `check_connection` の列挙を実機確認しました。その試験用資格やサーバーを本番に転用しません。このファイル操作用のコードで本番接続を行ったことを意味しません。
 

@@ -1,16 +1,19 @@
 package server
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 )
 
 var errDevinPath = errors.New("invalid, protected or unsupported file path")
+var errDevinTooLarge = errors.New("file or directory result exceeds the pcagent request budget")
 
 // Match the existing Windows permissions and protected install directories,
 // without imposing a workspace allowlist. The dedicated process also excludes
@@ -150,7 +153,28 @@ func (g *devinFileGuard) list(path string) ([]os.DirEntry, error) {
 	if err = g.check(f, true); err != nil {
 		return nil, err
 	}
-	return f.ReadDir(-1)
+	var entries []os.DirEntry
+	budget := MaxBodyBytes
+	for {
+		batch, e := f.ReadDir(128)
+		for _, entry := range batch {
+			// Reserve conservatively for JSON escaping, the returned path,
+			// entry metadata and the surrounding response object.
+			budget -= 6*(len(p)+2*len(entry.Name())) + 160
+			if budget <= 0 {
+				return nil, errDevinTooLarge
+			}
+			entries = append(entries, entry)
+		}
+		if errors.Is(e, io.EOF) {
+			break
+		}
+		if e != nil {
+			return nil, e
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	return entries, nil
 }
 
 func (g *devinFileGuard) read(path string) ([]byte, error) {
@@ -171,7 +195,11 @@ func (g *devinFileGuard) read(path string) ([]byte, error) {
 	if err = g.check(f, false); err != nil {
 		return nil, err
 	}
-	return io.ReadAll(f)
+	b, err := io.ReadAll(io.LimitReader(f, MaxBodyBytes+1))
+	if len(b) > MaxBodyBytes {
+		return nil, errDevinTooLarge
+	}
+	return b, err
 }
 
 func (g *devinFileGuard) write(path string, content []byte, mkdir bool) error {
@@ -185,25 +213,73 @@ func (g *devinFileGuard) write(path string, content []byte, mkdir bool) error {
 	}
 	defer r.Close()
 	name := filepath.Base(p)
-	// Do not truncate an existing file until its actual open handle passes
-	// the checks. Creation stays in the checked parent and never follows
-	// a last-component link when it races with file creation.
-	f, err := r.OpenFile(name, os.O_WRONLY|devinNonblock, 0)
-	if errors.Is(err, os.ErrNotExist) {
-		f, err = r.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL|devinNonblock, 0o644)
+	if len(content) > MaxBodyBytes {
+		return errDevinTooLarge
 	}
+	// Validate the original handle but do not truncate it. The replacement
+	// is fully staged and flushed in the very same, already opened directory.
+	f, err := r.OpenFile(name, os.O_RDONLY|devinNonblock, 0)
+	var old os.FileInfo
+	if err == nil {
+		err = g.check(f, false)
+		if err == nil {
+			old, err = f.Stat()
+		}
+		f.Close()
+		if err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	tmpName := ".pcagent-file-write-" + rand.Text()
+	stage, err := r.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL|devinNonblock, 0600)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	if err = g.check(f, false); err != nil {
+	defer r.Remove(tmpName)
+	if err = g.check(stage, false); err != nil {
+		stage.Close()
 		return err
 	}
-	if err = f.Truncate(0); err != nil {
+	if err = devinStageFile(stage, old); err != nil {
+		stage.Close()
 		return err
 	}
-	if _, err = f.Write(content); err != nil {
+	if _, err = stage.Write(content); err != nil {
+		stage.Close()
 		return err
 	}
-	return f.Close()
+	if err = stage.Sync(); err != nil {
+		stage.Close()
+		return err
+	}
+	if err = stage.Close(); err != nil {
+		return err
+	}
+	// Refuse a destination changed since the initial inspection rather
+	// than silently replacing a different file.
+	if old != nil {
+		f, err = r.OpenFile(name, os.O_RDONLY|devinNonblock, 0)
+		if err != nil {
+			return err
+		}
+		now, e := f.Stat()
+		if e == nil {
+			e = g.check(f, false)
+		}
+		f.Close()
+		if e != nil || !os.SameFile(old, now) || !old.ModTime().Equal(now.ModTime()) || old.Size() != now.Size() {
+			return errors.New("destination changed; not replaced")
+		}
+	}
+	parent, err := r.Open(".")
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	if err = g.check(parent, true); err != nil {
+		return err
+	}
+	return devinCommitFile(r, parent, tmpName, name, old != nil)
 }

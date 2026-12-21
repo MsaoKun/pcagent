@@ -92,6 +92,17 @@ func TestMCPDevinFilesDedicated(t *testing.T) {
 	ordinary := filepath.Join(work, "one", "fixture.txt")
 	h.call(token, "pc_write", map[string]any{"path": ordinary, "content": "disposable", "mkdir": true}, false)
 	h.call(token, "pc_write", map[string]any{"path": ordinary, "content": "shorter"}, false)
+	big := filepath.Join(work, "oversize.txt")
+	if err := os.WriteFile(big, make([]byte, MaxBodyBytes+1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.call(token, "pc_read", map[string]any{"path": big}, true); !strings.Contains(got, "request budget") {
+		t.Fatal("file read did not enforce the budget")
+	}
+	h.call(token, "pc_write", map[string]any{"path": filepath.Dir(ordinary), "content": "not allowed"}, true)
+	if matches, err := filepath.Glob(filepath.Join(filepath.Dir(ordinary), ".pcagent-file-*")); err != nil || len(matches) != 0 {
+		t.Fatal("staging or recovery files left behind on ordinary writes")
+	}
 	if got := h.call(token, "pc_read", map[string]any{"path": ordinary}, false); !strings.Contains(got, "shorter") || strings.Contains(got, "disposable") {
 		t.Fatal("file read did not return the overwritten contents")
 	}

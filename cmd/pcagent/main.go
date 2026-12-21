@@ -95,6 +95,8 @@ func runServe(args []string) error {
 	return serveWithContext(ctx, args)
 }
 
+func devinExecutableName(base string)bool{return strings.EqualFold(base,"pcagent-devin-files.exe")}
+
 func serveWithContext(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "directory for credentials, jobs, audit log")
@@ -120,6 +122,9 @@ func serveWithContext(ctx context.Context, args []string) error {
 		return err
 	}
 
+	if *mcpDevinFiles {
+		if err:=checkDevinFilesLaunch(*installDir,*dataDir,mcpProtectedDirs);err!=nil{return err}
+	}
 	if *mcpURL != "" {
 		host, _, err := net.SplitHostPort(*listen)
 		if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
