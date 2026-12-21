@@ -13,6 +13,8 @@ Assert-Equal (Convert-FunnelState $on $listen) 'on' 'matching public route'
 Assert-Equal (Convert-FunnelState ($on.Replace(':18787',':12345')) $listen) 'occupied' 'foreign route'
 Assert-Equal (Convert-FunnelState ($on.Replace('"node.example:443":true','"node.example:443":false')) $listen) 'off' 'private route'
 
+& (Join-Path $PSScriptRoot 'test-gui-start.ps1')
+
 # Override process/network probes and native invocation locally.
 $script:Calls = @()
 $script:Funnel = 'on'

@@ -93,6 +93,28 @@ try {
     Assert-True ($form.ClientSize.Height -eq ($lblStatus.Bottom + 10) -and $form.ClientSize.Height -lt 716) 'compact initial height and bottom margin'
     Assert-True ($lblStatus.Height -eq (2 * $lblStatus.Font.Height + 2) -and $lblStatus.AutoEllipsis) 'bounded two-line status'
     Assert-True ($lblStatus.Top -ge $lblInstallDir.Bottom) 'status below last settings row'
+    $snapshot = [pscustomobject]@{ ServerId=''; Url=''; Funnel='on'; Connections=@(); Mcp=$null
+        Runtime=[pscustomobject]@{ Stopped=$true; Running=$false; ProcessIds=@(); Port='closed' } }
+    Update-StatusView $snapshot
+    Assert-True ($btnStart.Enabled -and $btnStart.Text -eq '起動' -and $btnStop.Enabled -and $btnStop.Text -eq '公開解除' -and $btnStop.Tag -eq 'unpublish') 'residual route offers start or unpublish'
+    # Dispatch the actual displayed button's Click without showing the form.
+    & {
+        function Request-ServerAction($Action) { $script:guiClickedAction = $Action }
+        $script:guiClickedAction = ''
+        $click = [System.Windows.Forms.Button].GetMethod('OnClick', [Reflection.BindingFlags]'NonPublic,Instance')
+        [void]$click.Invoke($btnStop, @([EventArgs]::Empty))
+        Assert-True ($script:guiClickedAction -eq 'unpublish') 'stale route button dispatches only unpublish'
+    }
+    $snapshot.Funnel = 'off'
+    Update-StatusView $snapshot
+    Assert-True ($btnStart.Enabled -and -not $btnStop.Enabled -and $btnStop.Text -eq '停止' -and $btnStop.Tag -eq 'stop') 'clean stop offers start only'
+    $snapshot.Runtime.Stopped = $false
+    $snapshot.Runtime.Running = $true
+    Update-StatusView $snapshot
+    Assert-True ($btnStart.Enabled -and $btnStart.Text -eq '起動' -and $btnStop.Enabled) 'local-only server offers publish or stop'
+    $snapshot.Funnel = 'on'
+    Update-StatusView $snapshot
+    Assert-True (-not $btnStart.Enabled -and $btnStart.Text -eq '起動' -and $btnStop.Enabled) 'healthy server offers stop only'
     Set-Status 'previous message'
     Set-Status ('latest' + [Environment]::NewLine + 'detail')
     Assert-True ($lblStatus.Text -match 'latest detail$' -and $lblStatus.Text -notmatch 'previous message|[\r\n]') 'latest status replaces prior entry'

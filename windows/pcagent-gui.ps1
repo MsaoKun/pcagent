@@ -159,7 +159,8 @@ $btnStop.Text = '停止'
 $btnStop.Location = New-Object System.Drawing.Point(134, $script:rowY)
 $btnStop.Size = New-Object System.Drawing.Size(100, 28)
 $btnStop.Enabled = $true
-$btnStop.Add_Click({ Request-ServerAction 'stop' })
+$btnStop.Tag = 'stop'
+$btnStop.Add_Click({ Request-ServerAction ([string]$btnStop.Tag) })
 $form.Controls.Add($btnStop)
 
 $lblMcp = New-Object System.Windows.Forms.Label
@@ -508,20 +509,9 @@ function Start-StatusWorker {
             $result = $null
             try {
                 switch ($action) {
-                    'start' {
-                        $info = Read-KeyInfo
-                        if (-not $info['CREDENTIAL_ID']) { $result = [pscustomobject]@{ Ok=$false; Message='先に鍵をリンクまたは初期設定してください' } }
-                        else {
-                            $cfg = Get-PcagentConfig
-                            $probe = Get-PcagentFolderLink -Config $cfg
-                            if ($probe.Ok -and $probe.State -eq 'registered' -and $probe.KeyId -eq $info['CREDENTIAL_ID']) {
-                                $result = Start-PcagentServer -KeepFunnelOff
-                                if ($result.Ok -and (Test-PcagentKeyConnection -KeyDirectory $cfg['KEY_FOLDER'] -Config $cfg -ExpectedKeyId $probe.KeyId).Verified) { $result = Start-PcagentServer }
-                                elseif ($result.Ok) { $result = [pscustomobject]@{ Ok=$false; Message='起動後の鍵認証に失敗しました。Funnel は公開しません' } }
-                            } else { $result = Start-PcagentServer }
-                        }
-                    }
+                    'start' { $result = Start-PcagentGuiServer }
                     'link' { $result = Invoke-PcagentFolderRelink -Folder $folder -ExpiresDate $expiry -CommonPath $common -AllowLegacy:$legacy -ExpectedId $expected }
+                    'unpublish' { $result = Disable-PcagentStaleFunnel }
                     'stop'  { $result = Invoke-PcagentStopProcess -CommonPath $common }
                 }
             } catch {
@@ -569,6 +559,9 @@ function Request-ServerAction {
         $lblServer.Text = '停止処理中…'
         $lblFunnel.Text = '確認中…'
         Set-Status 'サーバーを停止しています…'
+    } elseif ($Action -eq 'unpublish') {
+        $lblFunnel.Text = '公開解除中…'
+        Set-Status '残存する公開設定のみ解除しています…'
     } elseif ($Action -eq 'link') {
         Update-CopyLinkHint $null
         $lblServer.Text = '鍵リンク処理中…'
@@ -591,6 +584,8 @@ function Update-StatusView {
         $form.Text = 'pcagent — ID: ' + $Snapshot.ServerId.Substring(0,12)
     }
     Update-McpIndicator
+    $btnStop.Text = '停止'
+    $btnStop.Tag = 'stop'
     if ($null -eq $Snapshot) {
         $lblServer.Text = '不明（状態取得失敗）'
         $lblFunnel.Text = '不明'
@@ -614,11 +609,13 @@ function Update-StatusView {
     }
     $startEnabled = ($rt.Stopped -or ($rt.Running -and $Snapshot.Funnel -eq 'off')) -and $Snapshot.Funnel -in @('on','off')
     $stopEnabled = -not ($rt.Stopped -and $Snapshot.Funnel -eq 'off')
+    # Mixed states offer two real choices, not contradictory server states.
+    if ($rt.Stopped -and $Snapshot.Funnel -eq 'on') { $btnStop.Text = '公開解除'; $btnStop.Tag = 'unpublish' }
     # Enable the destination before disabling the focused button. For a
     # completed stop, explicitly select Start (or Copy if Start unavailable).
     if ($startEnabled) { $btnStart.Enabled = $true }
     if ($stopEnabled) { $btnStop.Enabled = $true }
-    if (($btnStop.Focused -or $Action -eq 'stop') -and -not $stopEnabled) {
+    if (($btnStop.Focused -or $Action -in @('stop','unpublish')) -and -not $stopEnabled) {
         if ($startEnabled) { [void]$btnStart.Focus() } else { [void]$btnCopy.Focus() }
     } elseif (($btnStart.Focused -or $Action -eq 'start') -and -not $startEnabled) {
         if ($stopEnabled) { [void]$btnStop.Focus() } else { [void]$btnCopy.Focus() }
