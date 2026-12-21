@@ -56,18 +56,18 @@ func (s diskState) validate(resource string) error {
 		if !strings.HasPrefix(id,"cli_") || !validScope(c.Scope) || c.Created.IsZero() || len(c.Redirects)<1 || len(c.Redirects)>6 || len(c.Name)>120{return bad}
 		if c.Method!="none" && c.Method!="client_secret_basic" && c.Method!="client_secret_post"{return bad}
 		if (c.Method=="none")!=(c.Secret==digest{}){return bad}
-		for _,u:=range c.Redirects{if !validRedirect(u){return bad}}
+		if !c.validRedirectSet() || (c.isDevinProbe() && c.Scope!=scope){return bad}
 	}
-	validBinding:=func(id,redirect,scope string)bool{c,ok:=s.Clients[id];return ok && contains(c.Redirects,redirect) && validScope(scope) && scopeSubset(scope,c.Scope)}
+	validBinding:=func(id,redirect,scope string,operations bool)bool{c,ok:=s.Clients[id];return ok && contains(c.Redirects,redirect) && validScope(scope) && scopeSubset(scope,c.Scope) && !(c.isDevinProbe() && operations)}
 	for k,q:=range s.Pending{
-		if k==(digest{}) || !strings.HasPrefix(q.ID,"req_") || !validBinding(q.Client,q.Redirect,q.Scope) || !challengePattern.MatchString(q.Challenge) || q.Expires.IsZero() || (q.Decision!="" && q.Decision!="approve" && q.Decision!="deny"){return bad}
+		if k==(digest{}) || !strings.HasPrefix(q.ID,"req_") || !validBinding(q.Client,q.Redirect,q.Scope,q.Operations) || !challengePattern.MatchString(q.Challenge) || q.Expires.IsZero() || (q.Decision!="" && q.Decision!="approve" && q.Decision!="deny"){return bad}
 	}
 	for k,c:=range s.Codes{
-		if k==(digest{}) || !validBinding(c.Client,c.Redirect,c.Scope) || !challengePattern.MatchString(c.Challenge) || c.Expires.IsZero(){return bad}
+		if k==(digest{}) || !validBinding(c.Client,c.Redirect,c.Scope,c.Operations) || !challengePattern.MatchString(c.Challenge) || c.Expires.IsZero(){return bad}
 	}
 	for id,g:=range s.Grants{
 		c,ok:=s.Clients[g.Client]
-		if !strings.HasPrefix(id,"grant_") || !ok || g.Resource!=resource || !validScope(g.Scope) || !scopeSubset(g.Scope,c.Scope) || g.Expires.IsZero(){return bad}
+		if !strings.HasPrefix(id,"grant_") || !ok || g.Resource!=resource || !validScope(g.Scope) || !scopeSubset(g.Scope,c.Scope) || (c.isDevinProbe() && g.Operations) || g.Expires.IsZero(){return bad}
 	}
 	for _,m:=range []map[digest]token{s.Access,s.Refresh}{
 		for k,t:=range m{
@@ -209,7 +209,7 @@ func NewPersistent(public,dir string)(*Persistent,error){
 }
 // NewPersistentWithTools enables an explicit, immutable tool catalog. Older
 // probe-only grants still cannot access the catalog; new consent is required.
-func NewPersistentWithTools(public,dir string,tools []Tool,invoke func(*http.Request,Invocation) Result)(*Persistent,error){
+func NewPersistentWithTools(public,dir string,tools []Tool,invoke func(*http.Request,Invocation) Result,devinProbe bool)(*Persistent,error){
 	if len(tools)==0 || invoke==nil{return nil,errors.New("missing operation catalog")}
 	seen:=map[string]bool{"check_connection":true}
 	for _,tool:=range tools{
@@ -219,6 +219,7 @@ func NewPersistentWithTools(public,dir string,tools []Tool,invoke func(*http.Req
 	}
 	s,err:=NewPersistent(public,dir);if err!=nil{return nil,err}
 	s.p.tools=append([]Tool(nil),tools...)
+	s.p.devinProbe=devinProbe
 	s.invoke=invoke
 	return s,nil
 }

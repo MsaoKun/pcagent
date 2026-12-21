@@ -80,11 +80,16 @@ func decodeObject(t *testing.T,b []byte)map[string]any{
 }
 func (h mcpHarness) enroll(sc,capability string)(at,cid,gid string){
 	h.t.Helper()
+	at,cid,gid,_=h.enrollRedirect(testMCPRedirect,sc,capability)
+	return
+}
+func (h mcpHarness) enrollRedirect(redirect,sc,capability string)(at,cid,gid string,refresh url.Values){
+	h.t.Helper()
 	h.admin("open")
-	c:=decodeObject(h.t,h.request("POST","/oauth/register",string(jsonBytes(h.t,map[string]any{"redirect_uris":[]string{testMCPRedirect},"token_endpoint_auth_method":"client_secret_post"})),"application/json","",201).Body.Bytes())
+	c:=decodeObject(h.t,h.request("POST","/oauth/register",string(jsonBytes(h.t,map[string]any{"redirect_uris":[]string{redirect},"token_endpoint_auth_method":"client_secret_post"})),"application/json","",201).Body.Bytes())
 	cid=c["client_id"].(string);secret:=c["client_secret"].(string)
 	verifier:=strings.Repeat("a",43);hash:=sha256.Sum256([]byte(verifier))
-	q:=url.Values{"client_id":{cid},"redirect_uri":{testMCPRedirect},"response_type":{"code"},"scope":{sc},"state":{"test-state"},"resource":{testMCPOrigin+"/mcp"},"code_challenge":{base64.RawURLEncoding.EncodeToString(hash[:])},"code_challenge_method":{"S256"}}
+	q:=url.Values{"client_id":{cid},"redirect_uri":{redirect},"response_type":{"code"},"scope":{sc},"state":{"test-state"},"resource":{testMCPOrigin+"/mcp"},"code_challenge":{base64.RawURLEncoding.EncodeToString(hash[:])},"code_challenge_method":{"S256"}}
 	w:=h.request("GET","/oauth/authorize?"+q.Encode(),"","","",303);loc:=w.Header().Get("Location")
 	page:=h.request("GET",loc,"","","",200)
 	if !strings.Contains(page.Body.String(),capability){h.t.Fatal("browser did not disclose approval capability")}
@@ -92,16 +97,20 @@ func (h mcpHarness) enroll(sc,capability string)(at,cid,gid string){
 	if e:=json.Unmarshal([]byte(h.admin("list")),&rows);e!=nil{h.t.Fatal(e)}
 	var rid string
 	for _,row:=range rows{if row["client_id"]==cid && row["request_id"]!=""{
-		rid=row["request_id"];if row["scope"]!=sc || !strings.Contains(row["capability"],capability){h.t.Fatal("local approval did not disclose scope/capability")}
+		rid=row["request_id"];if row["scope"]!=sc || row["redirect_uri"]!=redirect || !strings.Contains(row["capability"],capability){h.t.Fatal("local approval did not disclose scope/capability")}
 	}}
 	if rid==""{h.t.Fatal("missing pending approval")}
 	h.admin("approve",rid);h.admin("close")
 	cb:=h.request("GET",loc,"","","",302)
 	u,e:=url.Parse(cb.Header().Get("Location"));if e!=nil{h.t.Fatal(e)}
-	v:=url.Values{"grant_type":{"authorization_code"},"client_id":{cid},"client_secret":{secret},"redirect_uri":{testMCPRedirect},"code":{u.Query().Get("code")},"code_verifier":{verifier},"resource":{testMCPOrigin+"/mcp"}}
+	code,state:=u.Query().Get("code"),u.Query().Get("state")
+	u.RawQuery=""
+	if u.String()!=redirect || code=="" || state!="test-state"{h.t.Fatal("unexpected callback target or state")}
+	v:=url.Values{"grant_type":{"authorization_code"},"client_id":{cid},"client_secret":{secret},"redirect_uri":{redirect},"code":{code},"code_verifier":{verifier},"resource":{testMCPOrigin+"/mcp"}}
 	tokens:=decodeObject(h.t,h.request("POST","/oauth/token",v.Encode(),"application/x-www-form-urlencoded","",200).Body.Bytes())
 	if tokens["scope"]!=sc{h.t.Fatal("unexpected issued scope")}
 	at=tokens["access_token"].(string)
+	refresh=url.Values{"grant_type":{"refresh_token"},"client_id":{cid},"client_secret":{secret},"refresh_token":{tokens["refresh_token"].(string)},"resource":{testMCPOrigin+"/mcp"}}
 	rows=nil;if e=json.Unmarshal([]byte(h.admin("list")),&rows);e!=nil{h.t.Fatal(e)}
 	for _,row:=range rows{if row["client_id"]==cid && row["grant_id"]!=""{gid=row["grant_id"]}}
 	if gid==""{h.t.Fatal("missing grant")}

@@ -103,6 +103,7 @@ func serveWithContext(ctx context.Context, args []string) error {
 	timeout := fs.Int("timeout", 300, "default exec timeout (seconds)")
 	maxJobs := fs.Int("max-jobs", 4, "max concurrent exec jobs")
 	mcpURL := fs.String("mcp-public-url", "", "opt in to MCP remote operations at exact HTTPS origin; default disabled; local consent required")
+	mcpDevinProbe := fs.Bool("mcp-devin-probe", false, "accept the exact Devin Cloud callback for check_connection only; requires --mcp-public-url and local consent")
 	if runtime.GOOS != "windows" {
 		// Sensible defaults for local Linux testing.
 		fs.Lookup("data-dir").DefValue = "./pcagent-data"
@@ -123,7 +124,8 @@ func serveWithContext(ctx context.Context, args []string) error {
 		InstallDir:     *installDir,
 		DefaultTimeout: time.Duration(*timeout) * time.Second,
 		MaxConcurrent:  *maxJobs,
-		MCPPublicURL: *mcpURL,
+		MCPPublicURL:   *mcpURL,
+		MCPDevinProbe:  *mcpDevinProbe,
 	})
 	if err != nil {
 		return err

@@ -50,6 +50,7 @@ type Config struct {
 	DefaultTimeout time.Duration // default exec timeout
 	MaxConcurrent  int           // max concurrent exec jobs
 	MCPPublicURL string // empty disables all MCP/OAuth routes
+	MCPDevinProbe bool  // opt in to the exact Devin callback, for check_connection only
 }
 
 // Server is the pcagent server.
@@ -75,6 +76,9 @@ func New(cfg Config) (*Server, error) {
 	if cfg.DataDir == "" {
 		return nil, errors.New("DataDir is required")
 	}
+	if cfg.MCPDevinProbe && cfg.MCPPublicURL == "" {
+		return nil, errors.New("MCP Devin probe requires an MCP public URL")
+	}
 	if cfg.DefaultTimeout <= 0 {
 		cfg.DefaultTimeout = DefaultJobTimeout
 	}
@@ -90,7 +94,7 @@ func New(cfg Config) (*Server, error) {
 	jobContext, cancelJobs := context.WithCancel(context.Background())
 	s := &Server{serverID:serverID,jobContext:jobContext,cancelJobs:cancelJobs,cfg:cfg,store:st,start:time.Now(),sem:make(chan struct{},cfg.MaxConcurrent)}
 	if cfg.MCPPublicURL != "" {
-		s.mcp, err = mcpprobe.NewPersistentWithTools(cfg.MCPPublicURL, st.Dir(), operationTools(), s.invokeMCP)
+		s.mcp, err = mcpprobe.NewPersistentWithTools(cfg.MCPPublicURL, st.Dir(), operationTools(), s.invokeMCP, cfg.MCPDevinProbe)
 		if err != nil { cancelJobs();return nil, fmt.Errorf("MCP store: %w", err) }
 	}
 	n, err := st.MarkRunningJobsUnknown()

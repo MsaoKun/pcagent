@@ -28,6 +28,7 @@ const (
 	scope = "mcp:read"
 	writeScope = "mcp:write"
 	allScopes = scope + " " + writeScope
+	devinCallback = "https://api.devin.ai/mcp/oauth/callback"
 	protocol = "2025-11-25"
 	maxClients = 64
 	maxPending = 32
@@ -64,6 +65,7 @@ type Probe struct {
 	access, refresh, spent map[digest]token
 	slots chan struct{}
 	tools []Tool // immutable, only configured on the integrated server
+	devinProbe bool // immutable; the exact Devin callback may only enroll for check_connection
 }
 
 func New(public string, out io.Writer) (*Probe,error) {
@@ -189,13 +191,36 @@ func (p *Probe) ServeHTTP(w http.ResponseWriter,r *http.Request) {
 
 // Adapted from upstream _valid_redirect/_redirect_trusted. The probe is
 // intentionally limited to the documented Google callback host/path patterns.
-func validRedirect(raw string) bool {
+func validGoogleRedirect(raw string) bool {
 	if len(raw)>2048 || strings.ContainsAny(raw,"\\#\r\n\t "){return false}
 	u,err:=url.Parse(raw)
 	if err!=nil || u.Scheme!="https" || u.User!=nil || u.Port()!="" || u.Fragment!="" || u.RawPath!="" || u.RawQuery!="" || u.ForceQuery{return false}
 	switch u.Host {case "oauth-redirect.googleusercontent.com","oauth-redirect-sandbox.googleusercontent.com","oauth-redirect-test.googleusercontent.com":default:return false}
 	return (strings.HasPrefix(u.Path,"/r/") || strings.HasPrefix(u.Path,"/a/")) && len(u.Path)>3
 }
+// A callback binds the client integration, not the identity of its user.
+func (c client) isDevinProbe() bool {
+	return len(c.Redirects) == 1 && c.Redirects[0] == devinCallback
+}
+
+// The store can be read with the opt-in disabled. It still rejects mixed
+// redirect sets, and unrecognized callbacks never pass as Google clients.
+func (c client) validRedirectSet() bool {
+	if c.isDevinProbe() {
+		return true
+	}
+	for _, redirect := range c.Redirects {
+		if !validGoogleRedirect(redirect) {
+			return false
+		}
+	}
+	return len(c.Redirects) != 0
+}
+
+func (p *Probe) clientEnabled(c client) bool {
+	return !c.isDevinProbe() || p.devinProbe
+}
+
 func mediaType(r *http.Request,expected string) bool {m,_,e:=mime.ParseMediaType(r.Header.Get("Content-Type"));return e==nil && m==expected}
 func decode(r *http.Request,v any) bool {
 	if !mediaType(r,"application/json"){return false}
@@ -205,15 +230,20 @@ func (p *Probe) register(w http.ResponseWriter,r *http.Request) {
 	if !p.now().Before(p.openUntil) || len(p.clients)>=maxClients{p.event("register","closed_or_full","","","");fail(w,429,"registration_closed");return}
 	var req struct{ Redirects []string `json:"redirect_uris"`; Name string `json:"client_name"`; Method string `json:"token_endpoint_auth_method"`; Grants []string `json:"grant_types"`; Responses []string `json:"response_types"`; Scope string `json:"scope"` }
 	if !decode(r,&req) || len(req.Redirects)==0 || len(req.Redirects)>6 || len(req.Name)>120{p.event("register","invalid_client_metadata","","","");fail(w,400,"invalid_client_metadata");return}
-	for _,v:=range req.Redirects{if !validRedirect(v){p.event("register","redirect_rejected","","","");fail(w,400,"invalid_redirect_uri");return}}
+	c:=client{Redirects:req.Redirects,Name:req.Name}
+	if !c.validRedirectSet() || !p.clientEnabled(c) {
+		p.event("register","redirect_rejected","","","");fail(w,400,"invalid_redirect_uri");return
+	}
 	for _,g:=range req.Grants{if g!="authorization_code" && g!="refresh_token"{fail(w,400,"invalid_client_metadata");return}}
 	for _,v:=range req.Responses{if v!="code"{fail(w,400,"invalid_client_metadata");return}}
 	if req.Method==""{req.Method="client_secret_basic"}
 	if req.Method!="client_secret_basic" && req.Method!="client_secret_post" && req.Method!="none"{fail(w,400,"invalid_client_metadata");return}
-	registeredScope,ok:=normalizeScope(req.Scope,allScopes)
-	if !ok{p.event("register","invalid_scope","","","");fail(w,400,"invalid_client_metadata");return}
+	defaultScope:=allScopes
+	if c.isDevinProbe(){defaultScope=scope}
+	registeredScope,ok:=normalizeScope(req.Scope,defaultScope)
+	if !ok || (c.isDevinProbe() && registeredScope!=scope){p.event("register","invalid_scope","","","");fail(w,400,"invalid_client_metadata");return}
 	id,err:=random("cli_");if err!=nil{fail(w,500,"server_error");return}
-	c:=client{Method:req.Method,Name:req.Name,Redirects:req.Redirects,Scope:registeredScope,Created:p.now()}
+	c.Method,c.Scope,c.Created=req.Method,registeredScope,p.now()
 	res:=map[string]any{"client_id":id,"client_id_issued_at":p.now().Unix(),"redirect_uris":req.Redirects,"token_endpoint_auth_method":req.Method,"grant_types":[]string{"authorization_code","refresh_token"},"response_types":[]string{"code"},"scope":registeredScope}
 	if req.Method!="none"{secret,err:=random("cs_");if err!=nil{fail(w,500,"server_error");return};c.Secret=hash(secret);res["client_secret"]=secret;res["client_secret_expires_at"]=0}
 	p.clients[id]=c;p.event("register","ok",id,"","");writeJSON(w,201,res)
@@ -249,8 +279,8 @@ func (p *Probe) authorize(w http.ResponseWriter,r *http.Request) {
 	q,err:=url.ParseQuery(r.URL.RawQuery)
 	if err!=nil || !one(q){fail(w,400,"invalid_request");return}
 	cid:=q.Get("client_id");c,ok:=p.clients[cid]
-	if !ok{p.event("authorize","unknown_client","","","");fail(w,400,"invalid_client");return}
-	if !contains(c.Redirects,q.Get("redirect_uri")) || !validRedirect(q.Get("redirect_uri")){p.event("authorize","redirect_rejected",cid,"","");fail(w,400,"invalid_request");return}
+	if !ok || !p.clientEnabled(c){p.event("authorize","unknown_client","","","");fail(w,400,"invalid_client");return}
+	if !contains(c.Redirects,q.Get("redirect_uri")) || !c.validRedirectSet(){p.event("authorize","redirect_rejected",cid,"","");fail(w,400,"invalid_request");return}
 	if q.Get("resource")!=p.resource {p.event("authorize","resource_mismatch",cid,"","");fail(w,400,"invalid_target");return}
 	requested,ok:=normalizeScope(q.Get("scope"),scope)
 	if !ok || !scopeSubset(requested,c.Scope){p.event("authorize","invalid_scope",cid,"","");fail(w,400,"invalid_scope");return}
@@ -260,13 +290,14 @@ func (p *Probe) authorize(w http.ResponseWriter,r *http.Request) {
 	if !p.now().Before(p.openUntil) || len(p.pending)>=maxPending{p.event("authorize","closed_or_full",cid,"","");fail(w,429,"registration_closed");return}
 	ticket,err:=random("wait_");if err!=nil{fail(w,500,"server_error");return}
 	id,err:=random("req_");if err!=nil{fail(w,500,"server_error");return}
-	p.pending[hash(ticket)]=pending{ID:id,Client:cid,Redirect:q.Get("redirect_uri"),State:q.Get("state"),Challenge:q.Get("code_challenge"),Scope:requested,Expires:p.now().Add(5*time.Minute),Operations:len(p.tools)>0}
+	p.pending[hash(ticket)]=pending{ID:id,Client:cid,Redirect:q.Get("redirect_uri"),State:q.Get("state"),Challenge:q.Get("code_challenge"),Scope:requested,Expires:p.now().Add(5*time.Minute),Operations:len(p.tools)>0 && !c.isDevinProbe()}
 	p.event("authorize","pending",cid,id,"")
 	http.Redirect(w,r,"/oauth/wait/"+ticket,http.StatusSeeOther)
 }
 func (p *Probe) wait(w http.ResponseWriter,ticket string) {
 	key:=hash(ticket);q,ok:=p.pending[key]
-	if !ok{fail(w,410,"request_expired");return}
+	c,known:=p.clients[q.Client]
+	if !ok || !known || !p.clientEnabled(c){fail(w,410,"request_expired");return}
 	if q.Decision==""{
 		w.Header().Set("Content-Type","text/html; charset=utf-8")
 		fmt.Fprintf(w,`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="2"><title>pcagent approval</title></head><body><h1>Waiting for local approval</h1><p>Confirm this request ID in the pcagent local console:</p><p>%s</p><p>Requested scope: %s</p><p>%s</p><p>No credentials are entered on this page.</p></body></html>`,html.EscapeString(q.ID),html.EscapeString(q.Scope),html.EscapeString(capabilityLabel(q.Operations)));return
@@ -305,6 +336,9 @@ func (p *Probe) tokenEndpoint(w http.ResponseWriter,r *http.Request) {
 	if r.URL.Path=="/oauth/revoke"{
 		k:=hash(v.Get("token"));for _,m:=range []map[digest]token{p.access,p.refresh,p.spent}{if t,ok:=m[k];ok && p.grants[t.Grant].Client==cid{p.revoke(t.Grant);break}}
 		w.WriteHeader(200);return
+	}
+	if !p.clientEnabled(p.clients[cid]){
+		p.event("token","invalid_client",cid,"","");fail(w,401,"invalid_client");return
 	}
 	// Refresh is bound to exactly one resource by its grant. Omission is
 	// permitted only for refresh; an explicitly supplied value must match.

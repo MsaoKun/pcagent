@@ -24,10 +24,11 @@ func (p *Probe) mcp(w http.ResponseWriter,r *http.Request) {
 	a:=strings.Fields(r.Header.Get("Authorization"))
 	if len(r.Header.Values("Authorization"))!=1 || len(a)!=2 || !strings.EqualFold(a[0],"Bearer"){p.event("mcp","missing_auth","","","");p.unauthorized(w);return}
 	t,ok:=p.access[hash(a[1])];g,valid:=p.grants[t.Grant]
-	if !ok || !valid || g.Revoked || g.Resource!=p.resource{p.event("mcp","invalid_auth","","","");p.unauthorized(w);return}
+	c,known:=p.clients[g.Client]
+	if !ok || !valid || !known || !p.clientEnabled(c) || g.Revoked || g.Resource!=p.resource{p.event("mcp","invalid_auth","","","");p.unauthorized(w);return}
 	// A pre-integration grant must never gain operation access through an
 	// upgrade. Probe-only grants retain their original read-only behavior.
-	operations:=g.Operations && len(p.tools)>0
+	operations:=g.Operations && len(p.tools)>0 && !c.isDevinProbe()
 	if !scopeSubset(t.Scope,g.Scope) || (!operations && !scopeSubset(scope,t.Scope)){
 		p.event("mcp","insufficient_scope",g.Client,"",t.Grant)
 		w.Header().Set("WWW-Authenticate",`Bearer error="insufficient_scope", scope="mcp:read"`)
