@@ -245,22 +245,74 @@ func (s *Persistent) Close(){
 
 // AdminPersistent is local-only; it does not create a missing store, start a
 // server or publish an HTTP management route. IDs are non-secret identifiers.
-func AdminPersistent(public,dir string,args []string)(string,error){
-	if !((len(args)==1 && contains([]string{"open","close","list","provision-devin-files"},args[0])) || (len(args)==2 && contains([]string{"approve","deny","revoke"},args[0]))){return "",errors.New("usage: admin mcp --public-url HTTPS_ORIGIN [--data-dir DIR] open|close|list|provision-devin-files|approve ID|deny ID|revoke ID")}
-	s,err:=persistent(public,dir);if err!=nil{return "",err}
+func AdminPersistent(public, dir string, args []string) (string, error) {
+	return AdminPersistentForMode(public, dir, "", args)
+}
+
+// AdminPersistentForMode binds an operation to the existing store's mode under
+// the same lock as the operation. The GUI never manages an unverified store.
+func AdminPersistentForMode(public, dir, mode string, args []string) (string, error) {
+	if mode != "" && mode != "devin-files" {
+		return "", errors.New("unknown required OAuth store mode")
+	}
+	if !((len(args) == 1 && contains([]string{"open", "close", "list", "provision-devin-files", "status"}, args[0])) || (len(args) == 2 && contains([]string{"approve", "deny", "revoke"}, args[0]))) || (args[0] == "status" && mode != "devin-files") {
+		return "", errors.New("usage: admin mcp --public-url HTTPS_ORIGIN [--data-dir DIR] [--require-mode devin-files] open|close|list|status|provision-devin-files|approve ID|deny ID|revoke ID")
+	}
+	s, err := persistent(public, dir)
+	if err != nil {
+		return "", err
+	}
 	var result string
-	var provisionErr error
-	err=s.transact(false,false,func(){
-		if args[0]=="provision-devin-files"{
-			result,provisionErr=s.p.provisionDevinFiles()
+	var actionErr error
+	err = s.transact(false, false, func() {
+		if mode == "devin-files" && !s.p.devinFilesStore {
+			actionErr = errors.New("OAuth store is not a dedicated Devin files store")
 			return
 		}
-		result=s.p.Command(args)
+		switch args[0] {
+		case "status":
+			clientID := ""
+			for id, c := range s.p.clients {
+				if c.DevinFiles {
+					clientID = id
+				}
+			}
+			active := 0
+			now := s.p.now()
+			for _, q := range s.p.pending {
+				if now.Before(q.Expires) {
+					active++
+				}
+			}
+			// No pending request, tokens, digests, paths or secret content.
+			enrollment := "closed"
+			if now.Before(s.p.openUntil) {
+				enrollment = "accepting"
+				if active >= maxPending {
+					enrollment = "full"
+				}
+			}
+			data, e := json.Marshal(map[string]any{
+				"mode": mode, "origin": s.p.base, "client_id": clientID,
+				"accepting": enrollment == "accepting", "enrollment": enrollment,
+			})
+			result, actionErr = string(data), e
+		case "provision-devin-files":
+			result, actionErr = s.p.provisionDevinFiles()
+		default:
+			result = s.p.Command(args)
+		}
 	})
-	if err!=nil{return "",err}
-	if provisionErr!=nil{return "",provisionErr}
-	if result=="unknown grant" || result=="no such undecided request"{return "",errors.New(result)}
-	return result,nil
+	if err != nil {
+		return "", err
+	}
+	if actionErr != nil {
+		return "", actionErr
+	}
+	if result == "unknown grant" || result == "no such undecided request" {
+		return "", errors.New(result)
+	}
+	return result, nil
 }
 
 type bufferedResponse struct { header http.Header; status int; body bytes.Buffer }

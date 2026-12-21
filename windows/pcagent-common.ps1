@@ -496,42 +496,214 @@ function Set-PcagentMcpEnabled {
     return $cfg
 }
 
-function Invoke-PcagentMcpAdmin {
-    param([ValidateSet('open','close','list','approve','deny','revoke')][string]$Action,
-          [string]$Id = '', [hashtable]$Config = (Get-PcagentConfig),
-          [string]$Origin = (Get-PcagentMcpOrigin))
-    if (-not $Origin -or (Get-PcagentMcpOrigin -Url $Origin) -cne $Origin) { throw 'MCP の公開 URL を確認できません' }
+function Test-PcagentMcpAdminId {
+    param([string]$Action,[string]$Id)
     if ($Action -in @('approve','deny')) {
         if ($Id -cnotmatch '^req_[A-Za-z0-9_-]{43}$') { throw '認可リクエスト ID が不正です' }
     } elseif ($Action -eq 'revoke') {
         if ($Id -cnotmatch '^grant_[A-Za-z0-9_-]{43}$') { throw 'Grant ID が不正です' }
     } elseif ($Id) { throw '不要な ID が指定されました' }
+}
+
+function ConvertFrom-PcagentMcpAdminRows {
+    param([string]$Output)
+    $json = $Output.Trim()
+    if (-not $json.StartsWith('[') -or -not $json.EndsWith(']')) { throw 'MCP 一覧の応答が不正です' }
+    # Windows PowerShell 5.1 emits a top-level JSON array as one
+    # pipeline object, even when it is empty. Parse it as an object
+    # property and enumerate its rows explicitly, consistently in 5.1
+    # and newer PowerShell. Validate all rows before emitting any.
+    $parsed = ConvertFrom-Json -InputObject ('{"rows":' + $json + '}') -ErrorAction Stop
+    if (@($parsed.PSObject.Properties).Count -ne 1 -or $parsed.rows -isnot [array]) { throw 'MCP 一覧の応答が不正です' }
+    foreach ($row in $parsed.rows) {
+        if ($null -eq $row -or $row -isnot [System.Management.Automation.PSCustomObject] -or $row -is [array]) { throw 'MCP 一覧の行が不正です' }
+        $requestId = $row.request_id
+        $grantId = $row.grant_id
+        if ($requestId -is [string] -and $requestId -cmatch '^req_[A-Za-z0-9_-]{43}$' -and -not $row.PSObject.Properties['grant_id']) { continue }
+        if ($grantId -is [string] -and $grantId -cmatch '^grant_[A-Za-z0-9_-]{43}$' -and -not $row.PSObject.Properties['request_id']) { continue }
+        throw 'MCP 一覧の ID が不正です'
+    }
+    foreach ($row in $parsed.rows) { $row }
+}
+
+function Invoke-PcagentMcpAdmin {
+    param([ValidateSet('open','close','list','approve','deny','revoke')][string]$Action,
+          [string]$Id = '', [hashtable]$Config = (Get-PcagentConfig),
+          [string]$Origin = (Get-PcagentMcpOrigin))
+    if (-not $Origin -or (Get-PcagentMcpOrigin -Url $Origin) -cne $Origin) { throw 'MCP の公開 URL を確認できません' }
+    Test-PcagentMcpAdminId -Action $Action -Id $Id
     $argsList = @('admin','mcp','--data-dir',$Config['DATA_DIR'],'--public-url',$Origin,$Action)
     if ($Id) { $argsList += $Id }
     $r = Invoke-Captured -FilePath (Get-ExePath 'pcagent.exe') -ArgumentList $argsList -TimeoutMs 2000 -Utf8Output
     if ($r.ExitCode -ne 0) { throw "MCP 管理処理を確認できません（exit $($r.ExitCode)）。状態・URL・アクセス権を確認し再試行してください" }
     if ($Action -eq 'list') {
-        $json = $r.Output.Trim()
-        if (-not $json.StartsWith('[') -or -not $json.EndsWith(']')) { throw 'MCP 一覧の応答が不正です' }
-        # Windows PowerShell 5.1 emits a top-level JSON array as one
-        # pipeline object, even when it is empty. Parse it as an object
-        # property and enumerate its rows explicitly, consistently in 5.1
-        # and newer PowerShell. Validate all rows before emitting any.
-        $parsed = ConvertFrom-Json -InputObject ('{"rows":' + $json + '}') -ErrorAction Stop
-        if (@($parsed.PSObject.Properties).Count -ne 1 -or $parsed.rows -isnot [array]) { throw 'MCP 一覧の応答が不正です' }
-        foreach ($row in $parsed.rows) {
-            if ($null -eq $row -or $row -isnot [System.Management.Automation.PSCustomObject] -or $row -is [array]) { throw 'MCP 一覧の行が不正です' }
-            $requestId = $row.request_id
-            $grantId = $row.grant_id
-            if ($requestId -is [string] -and $requestId -cmatch '^req_[A-Za-z0-9_-]{43}$' -and -not $row.PSObject.Properties['grant_id']) { continue }
-            if ($grantId -is [string] -and $grantId -cmatch '^grant_[A-Za-z0-9_-]{43}$' -and -not $row.PSObject.Properties['request_id']) { continue }
-            throw 'MCP 一覧の ID が不正です'
-        }
-        foreach ($row in $parsed.rows) { $row }
-        return
+        return ConvertFrom-PcagentMcpAdminRows $r.Output
     }
     return $r.Output.Trim()
 }
+
+
+# The Devin target comes from the explicit arguments of an existing process.
+# Accept the unambiguous subset produced by pcagent's own Windows argument
+# quoting. Quoting/unknown/duplicate target flags fail closed rather than
+# guessing a listener or reading an OAuth database.
+function ConvertFrom-PcagentDevinCommandLine {
+    param([string]$CommandLine, [string]$Executable)
+    if (-not $Executable -or [IO.Path]::GetFileName($Executable) -ine 'pcagent-devin-files.exe' -or
+        -not $CommandLine -or $CommandLine.Length -gt 32767 -or $CommandLine -match '[\r\n]|\\+"') { return }
+    $tokens = @()
+    $index = 0
+    $lex = [regex]'\G\s*(?:(?<key>--?[a-z-]+)=(?="))?(?:"(?<arg>[^"]*)"|(?<arg>[^\s"]+))(?=\s|$)'
+    foreach ($m in $lex.Matches($CommandLine)) {
+        if ($m.Index -ne $index) { return }
+        $index += $m.Length
+        $token = $m.Groups['arg'].Value
+        if ($m.Groups['key'].Success) { $token = $m.Groups['key'].Value + '=' + $token }
+        $tokens += $token
+    }
+    if ($CommandLine.Substring($index).Trim() -or $tokens.Count -lt 3 -or $tokens[1] -cne 'serve') { return }
+    # Windows can supply argv[0] as just the expected basename. The actual
+    # image path comes independently from CIM, and the socket owner PID must
+    # still match. If a path is given in argv[0], require the same full path.
+    if (-not [string]::Equals($tokens[0],'pcagent-devin-files.exe',[StringComparison]::OrdinalIgnoreCase)) {
+        try {
+            if ($tokens[0] -notmatch '^[a-z]:[\\/]' -or
+                -not [string]::Equals([IO.Path]::GetFullPath($tokens[0]),[IO.Path]::GetFullPath($Executable),[StringComparison]::OrdinalIgnoreCase)) { return }
+        } catch { return }
+    }
+    $opts = @{}
+    for ($i = 2; $i -lt $tokens.Count; $i++) {
+        if ($tokens[$i] -cnotmatch '^--?(?<name>[a-z-]+)(?:=(?<value>.*))?$') { return }
+        $name = $Matches['name']
+        $withValue = $tokens[$i].Contains('=')
+        $value = $Matches['value']
+        if ($name -eq 'mcp-devin-files') {
+            if ($opts.ContainsKey($name) -or ($withValue -and $value -cne 'true')) { return }
+            $opts[$name] = 'true'
+            continue
+        }
+        if ($name -notin @('listen','data-dir','install-dir','mcp-public-url','mcp-protect-dir','timeout','max-jobs')) { return }
+        if (-not $withValue) { $i++; if ($i -ge $tokens.Count) { return }; $value = $tokens[$i] }
+        if (-not $value -or $value.StartsWith('-')) { return }
+        if ($name -eq 'mcp-protect-dir') { continue }
+        if ($opts.ContainsKey($name)) { return }
+        $opts[$name] = $value
+    }
+    if (-not $opts['mcp-devin-files'] -or -not $opts['listen'] -or -not $opts['data-dir'] -or -not $opts['mcp-public-url']) { return }
+    if ($opts['listen'] -cnotmatch '^(?<addr>127\.0\.0\.1|\[::1\]):(?<port>[1-9][0-9]{0,4})$' -or [int]$Matches['port'] -gt 65535) { return }
+    $address = $Matches['addr'].Trim('[',']')
+    $port = [int]$Matches['port']
+    if ($opts['data-dir'] -notmatch '^[a-z]:[\\/]') { return }
+    try {
+        $u = [uri]$opts['mcp-public-url']
+        if (-not $u.IsAbsoluteUri -or $u.Scheme -ne 'https' -or $u.HostNameType -ne [UriHostNameType]::Dns -or
+            $u.UserInfo -or $u.Query -or $u.Fragment -or $u.AbsolutePath -ne '/') { return }
+        $origin = $u.GetLeftPart([UriPartial]::Authority)
+        if ($opts['mcp-public-url'].TrimEnd('/') -cne $origin) { return }
+        return [pscustomobject]@{ Origin=$origin; Listen=$opts['listen']; Address=$address; Port=$port; DataDir=[IO.Path]::GetFullPath($opts['data-dir']) }
+    } catch { return }
+}
+
+function Get-PcagentDevinLocalMetadata {
+    param($Binding)
+    $resp = $null
+    try {
+        $req = [Net.WebRequest]::Create("http://$($Binding.Listen)/.well-known/oauth-authorization-server")
+        $req.Host = ([uri]$Binding.Origin).Authority
+        $req.Method = 'GET'
+        $req.Proxy = $null
+        $req.AllowAutoRedirect = $false
+        $req.Timeout = 1000
+        $req.ReadWriteTimeout = 1000
+        $resp = $req.GetResponse()
+        if ([int]$resp.StatusCode -ne 200) { return }
+        $reader = New-Object IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
+        try {
+            $buf = New-Object char[] 8192
+            $n = $reader.ReadBlock($buf,0,$buf.Length)
+            if ($n -gt 0 -and $n -lt $buf.Length) { return (-join $buf[0..($n-1)]) | ConvertFrom-Json -ErrorAction Stop }
+        } finally { $reader.Dispose() }
+    } catch { return }
+    finally { if ($resp) { $resp.Close() } }
+}
+
+function Invoke-PcagentDevinStoreAdmin {
+    param([ValidateSet('status','open','close','list','provision-devin-files','approve','deny','revoke')][string]$Action,
+          [Parameter(Mandatory=$true)]$Target,[string]$Id = '')
+    Test-PcagentMcpAdminId -Action $Action -Id $Id
+    $argsList = @('admin','mcp','--data-dir',[string]$Target.DataDir,'--public-url',[string]$Target.Origin,'--require-mode','devin-files',$Action)
+    if ($Id) { $argsList += $Id }
+    # Execute only the installed standard admin, never a discovered executable.
+    $r = Invoke-Captured -FilePath (Get-ExePath 'pcagent.exe') -ArgumentList $argsList -TimeoutMs 2000 -Utf8Output
+    if ($r.ExitCode -ne 0) { throw 'Devin 用のローカル認証ストアを確認できません。バージョン・アクセス権・稼働状態を確認してください。' }
+    if ($Action -eq 'list') { return ConvertFrom-PcagentMcpAdminRows $r.Output }
+    return $r.Output.Trim()
+}
+
+function Get-PcagentDevinBinding {
+    param([Parameter(Mandatory=$true)]$Process, [hashtable]$Config = (Get-PcagentConfig))
+    if ($Process.Name -ine 'pcagent-devin-files.exe' -or -not $Process.CreationDate -or $Process.ProcessId -le 0) { return }
+    $binding = ConvertFrom-PcagentDevinCommandLine -CommandLine $Process.CommandLine -Executable $Process.ExecutablePath
+    if (-not $binding -or (Test-PcagentSameFolder $binding.DataDir $Config['DATA_DIR']) -or $binding.Listen -ceq $Config['LISTEN']) { return }
+    if (([uri]$binding.Origin).Port -eq 443) {
+        $google = Get-PcagentMcpOrigin
+        if (-not $google -or $binding.Origin -ceq $google) { return }
+    }
+    $socket = @(Get-NetTCPConnection -LocalAddress $binding.Address -LocalPort $binding.Port -State Listen -ErrorAction SilentlyContinue)
+    if ($socket.Count -ne 1 -or $socket[0].OwningProcess -ne $Process.ProcessId) { return }
+    $meta = Get-PcagentDevinLocalMetadata $binding
+    if (-not $meta -or $meta.issuer -cne $binding.Origin -or
+        $meta.authorization_endpoint -cne "$($binding.Origin)/oauth/authorize" -or
+        $meta.token_endpoint -cne "$($binding.Origin)/oauth/token" -or
+        $meta.PSObject.Properties['registration_endpoint'] -or
+        @($meta.token_endpoint_auth_methods_supported).Count -ne 1 -or $meta.token_endpoint_auth_methods_supported[0] -cne 'none') { return }
+    $binding | Add-Member -NotePropertyName ProcessId -NotePropertyValue ([int]$Process.ProcessId)
+    $binding | Add-Member -NotePropertyName Created -NotePropertyValue $Process.CreationDate
+    return $binding
+}
+
+function Test-PcagentSameDevinBinding {
+    param($First,$Second)
+    return ($First -and $Second -and $First.ProcessId -eq $Second.ProcessId -and
+        $First.Created -eq $Second.Created -and $First.Origin -ceq $Second.Origin -and
+        $First.Listen -ceq $Second.Listen -and (Test-PcagentSameFolder $First.DataDir $Second.DataDir))
+}
+
+function Confirm-PcagentDevinTarget {
+    param([Parameter(Mandatory=$true)]$Target)
+    $process = Get-CimInstance Win32_Process -Filter "ProcessId = $([int]$Target.ProcessId)" -Property Name,ProcessId,ExecutablePath,CommandLine,CreationDate -ErrorAction Stop
+    $actual = if ($process) { Get-PcagentDevinBinding -Process $process } else { $null }
+    if (-not (Test-PcagentSameDevinBinding $Target $actual)) { throw 'Devin の管理対象が変わったか確認できません。管理画面を開き直してください。' }
+    $status = Invoke-PcagentDevinStoreAdmin -Action 'status' -Target $actual | ConvertFrom-Json -ErrorAction Stop
+    if ($status.mode -cne 'devin-files' -or $status.origin -cne $actual.Origin -or $status.accepting -isnot [bool] -or
+        $status.enrollment -cnotin @('accepting','closed','full') -or $status.accepting -ne ($status.enrollment -ceq 'accepting') -or
+        $status.client_id -isnot [string] -or ($status.client_id -and $status.client_id -cnotmatch '^cli_[A-Za-z0-9_-]{43}$')) {
+        throw 'Devin 専用ストアと接続先を照合できません。'
+    }
+    return $status
+}
+
+function Get-PcagentDevinTargets {
+    $processes = @(Get-CimInstance Win32_Process -Filter "Name = 'pcagent-devin-files.exe'" -Property Name,ProcessId,ExecutablePath,CommandLine,CreationDate -ErrorAction Stop)
+    if ($processes.Count -gt 16) { throw 'Devin の稼働候補が多すぎます。' }
+    $cfg = Get-PcagentConfig
+    foreach ($process in $processes) {
+        $item = Get-PcagentDevinBinding -Process $process -Config $cfg
+        if ($item) { $item }
+    }
+}
+
+function Get-PcagentDevinSetupFields {
+    param([Parameter(Mandatory=$true)]$Target,[string]$ClientId)
+    if ($ClientId -and $ClientId -cnotmatch '^cli_[A-Za-z0-9_-]{43}$') { throw 'Devin 用のクライアント ID を確認できません。' }
+    # Public, selectable fields for Devin's standalone MCP editor. This is
+    # not a plugin manifest and never supplies a secret or auth header.
+    return [pscustomobject]@{ ServerUrl="$($Target.Origin)/mcp"; ClientId=$ClientId;
+        Scopes='mcp:read mcp:write'; Callback='https://api.devin.ai/mcp/oauth/callback' }
+}
+
+
+
 
 function Get-PcagentRuntimeState {
     $cfg = Get-PcagentConfig

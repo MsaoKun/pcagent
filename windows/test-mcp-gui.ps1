@@ -176,6 +176,81 @@ try {
     $script:AdminExit = 0
     $script:AdminOutput = '{}'
     Assert-Throws { Invoke-PcagentMcpAdmin -Action list } 'invalid list shape'
+
+    # Two synthetic targets. The distinct instance is verified by process
+    # arguments, listener ownership, dedicated discovery and store mode.
+    $devExe = Join-Path $root 'pcagent-devin-files.exe'
+    $devData = Join-Path $root '専用 data'
+    $devOrigin = 'https://devin.tail.ts.net:8443'
+    $devArgs = @($devExe,'serve','--listen','127.0.0.1:19888','--data-dir',$devData,
+        '--mcp-public-url',$devOrigin,'--mcp-devin-files','--mcp-protect-dir',(Get-PcagentConfig)['DATA_DIR'])
+    $baseDevinCommand = Join-NativeArguments $devArgs
+    $script:MockDevin = [pscustomobject]@{ Name='pcagent-devin-files.exe'; ProcessId=567; ExecutablePath=$devExe;
+        CommandLine=$baseDevinCommand; CreationDate=[datetime]'2026-12-20T01:02:03' }
+    $script:MockListenerOwner = 567
+    $script:MockDevMetadata = [pscustomobject]@{ issuer=$devOrigin; authorization_endpoint="$devOrigin/oauth/authorize";
+        token_endpoint="$devOrigin/oauth/token"; token_endpoint_auth_methods_supported=@('none') }
+    function Get-NetTCPConnection {
+        [CmdletBinding()] param($LocalAddress,$LocalPort,$State)
+        if ($LocalAddress -ceq '127.0.0.1' -and $LocalPort -eq 19888 -and $State -ceq 'Listen') {
+            return [pscustomobject]@{ OwningProcess=$script:MockListenerOwner }
+        }
+    }
+    function Get-CimInstance {
+        [CmdletBinding()] param($ClassName,$Filter,$Property)
+        if ($ClassName -ceq 'Win32_Process' -and $Filter -in @("Name = 'pcagent-devin-files.exe'",'ProcessId = 567')) { return $script:MockDevin }
+    }
+    function Get-PcagentDevinLocalMetadata { param($Binding); return $script:MockDevMetadata }
+    $script:MachineURL = 'https://node.tail.ts.net/'
+    $target = @(Get-PcagentDevinTargets)
+    Assert-Equal $target.Count 1 'select one verified dedicated instance'
+    $target = $target[0]
+    Assert-Equal $target.Origin $devOrigin 'origin copied from selected dedicated process, not inferred 443'
+    Assert-Equal $target.DataDir $devData 'quoted local data path preserved'
+    $shortArgs = $devArgs.Clone()
+    $shortArgs[0] = 'pcagent-devin-files.exe'
+    $script:MockDevin.CommandLine = Join-NativeArguments $shortArgs
+    $shortTarget = @(Get-PcagentDevinTargets)
+    Assert-Equal $shortTarget.Count 1 'normal Windows basename argv0 accepted with independently verified image and PID'
+    Assert-Equal (Test-PcagentSameDevinBinding $target $shortTarget[0]) $true 'basename still binds the same exact process, origin and private store'
+    $otherArgs = $devArgs.Clone()
+    $otherArgs[0] = Join-Path (Join-Path $root 'different') 'pcagent-devin-files.exe'
+    $script:MockDevin.CommandLine = Join-NativeArguments $otherArgs
+    Assert-Equal @(Get-PcagentDevinTargets).Count 0 'a supplied full image path must match the observed image'
+    foreach ($bad in @(
+        ($baseDevinCommand + ' --listen 127.0.0.1:19999'),
+        ($baseDevinCommand -replace '127\.0\.0\.1:19888','0.0.0.0:19888'),
+        ($baseDevinCommand -replace ' --mcp-devin-files',''),
+        ($baseDevinCommand -replace ' --mcp-devin-files',' --mcp-devin-files=false'),
+        ($baseDevinCommand -replace [regex]::Escape($devOrigin),'http://devin.tail.ts.net:8443'),
+        ($baseDevinCommand + ' unexpected positional')
+    )) {
+        $script:MockDevin.CommandLine = $bad
+        Assert-Equal @(Get-PcagentDevinTargets).Count 0 'unsafe or ambiguous process not selectable'
+    }
+    $script:MockDevin.CommandLine = $baseDevinCommand
+    $script:MockListenerOwner = 568
+    Assert-Equal @(Get-PcagentDevinTargets).Count 0 'wrong listener PID not selectable'
+    $script:MockListenerOwner = 567
+    $script:MockDevMetadata | Add-Member -NotePropertyName registration_endpoint -NotePropertyValue "$devOrigin/oauth/register"
+    Assert-Equal @(Get-PcagentDevinTargets).Count 0 'listener advertising dynamic registration is not Devin files mode'
+    $script:MockDevMetadata.PSObject.Properties.Remove('registration_endpoint')
+    $script:AdminOutput = '{"mode":"devin-files","origin":"' + $devOrigin + '","client_id":"cli_' + ('c' * 43) + '","accepting":false,"enrollment":"closed"}'
+    $status = Confirm-PcagentDevinTarget -Target $target
+    Assert-Equal $status.accepting $false 'verified dedicated status'
+    Assert-Equal $script:Calls[-1].Path (Get-ExePath 'pcagent.exe') 'only shipped native admin executed'
+    Assert-Equal ($script:Calls[-1].Args -join '|') ("admin|mcp|--data-dir|$devData|--public-url|$devOrigin|--require-mode|devin-files|status") 'dedicated mode required within transaction'
+    $fields = Get-PcagentDevinSetupFields -Target $target -ClientId $status.client_id
+    Assert-Equal $fields.ServerUrl "$devOrigin/mcp" 'standalone Server URL uses exact dedicated origin'
+    Assert-Equal $fields.ClientId $status.client_id 'standalone exposes only the public client ID'
+    Assert-Equal $fields.Scopes 'mcp:read mcp:write' 'standalone consent retains existing allowed scopes'
+    Assert-Equal @($fields.PSObject.Properties).Count 4 'no secret or manifest embedded in standalone setup fields'
+    $script:MockDevin.CreationDate = $script:MockDevin.CreationDate.AddSeconds(1)
+    $count = $script:Calls.Count
+    Assert-Throws { Confirm-PcagentDevinTarget -Target $target } 'replacement process requires explicit selection'
+    Assert-Equal $script:Calls.Count $count 'changed target does not invoke even status against the old store'
+
+
     Write-Host 'MCP GUI common-function tests passed'
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force

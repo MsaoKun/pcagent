@@ -216,8 +216,9 @@ func runAdmin(args []string) error {
 	case "mcp":
 		fs := newFS()
 		public := fs.String("public-url", "", "exact configured MCP HTTPS origin")
+		mode := fs.String("require-mode", "", "require the configured OAuth store mode (devin-files)")
 		if err := fs.Parse(rest); err != nil { return err }
-		result, err := mcpprobe.AdminPersistent(*public, fs.Lookup("data-dir").Value.String(), fs.Args())
+		result, err := mcpprobe.AdminPersistentForMode(*public, fs.Lookup("data-dir").Value.String(), *mode, fs.Args())
 		if err != nil { return err }
 		fmt.Println(result)
 		return nil
