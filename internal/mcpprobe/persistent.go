@@ -285,9 +285,16 @@ func AdminPersistentForMode(public, dir, mode string, args []string) (string, er
 				}
 			}
 			// No pending request, tokens, digests, paths or secret content.
+			enrollment := "closed"
+			if now.Before(s.p.openUntil) {
+				enrollment = "accepting"
+				if active >= maxPending {
+					enrollment = "full"
+				}
+			}
 			data, e := json.Marshal(map[string]any{
 				"mode": mode, "origin": s.p.base, "client_id": clientID,
-				"accepting": now.Before(s.p.openUntil) && active < maxPending,
+				"accepting": enrollment == "accepting", "enrollment": enrollment,
 			})
 			result, actionErr = string(data), e
 		case "provision-devin-files":

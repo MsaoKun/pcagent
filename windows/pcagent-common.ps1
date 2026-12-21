@@ -561,8 +561,16 @@ function ConvertFrom-PcagentDevinCommandLine {
         if ($m.Groups['key'].Success) { $token = $m.Groups['key'].Value + '=' + $token }
         $tokens += $token
     }
-    if ($CommandLine.Substring($index).Trim() -or $tokens.Count -lt 3 -or
-        -not [string]::Equals($tokens[0],$Executable,[StringComparison]::OrdinalIgnoreCase) -or $tokens[1] -cne 'serve') { return }
+    if ($CommandLine.Substring($index).Trim() -or $tokens.Count -lt 3 -or $tokens[1] -cne 'serve') { return }
+    # Windows can supply argv[0] as just the expected basename. The actual
+    # image path comes independently from CIM, and the socket owner PID must
+    # still match. If a path is given in argv[0], require the same full path.
+    if (-not [string]::Equals($tokens[0],'pcagent-devin-files.exe',[StringComparison]::OrdinalIgnoreCase)) {
+        try {
+            if ($tokens[0] -notmatch '^[a-z]:[\\/]' -or
+                -not [string]::Equals([IO.Path]::GetFullPath($tokens[0]),[IO.Path]::GetFullPath($Executable),[StringComparison]::OrdinalIgnoreCase)) { return }
+        } catch { return }
+    }
     $opts = @{}
     for ($i = 2; $i -lt $tokens.Count; $i++) {
         if ($tokens[$i] -cnotmatch '^--?(?<name>[a-z-]+)(?:=(?<value>.*))?$') { return }
@@ -668,6 +676,7 @@ function Confirm-PcagentDevinTarget {
     if (-not (Test-PcagentSameDevinBinding $Target $actual)) { throw 'Devin の管理対象が変わったか確認できません。管理画面を開き直してください。' }
     $status = Invoke-PcagentDevinStoreAdmin -Action 'status' -Target $actual | ConvertFrom-Json -ErrorAction Stop
     if ($status.mode -cne 'devin-files' -or $status.origin -cne $actual.Origin -or $status.accepting -isnot [bool] -or
+        $status.enrollment -cnotin @('accepting','closed','full') -or $status.accepting -ne ($status.enrollment -ceq 'accepting') -or
         $status.client_id -isnot [string] -or ($status.client_id -and $status.client_id -cnotmatch '^cli_[A-Za-z0-9_-]{43}$')) {
         throw 'Devin 専用ストアと接続先を照合できません。'
     }
@@ -684,11 +693,13 @@ function Get-PcagentDevinTargets {
     }
 }
 
-function Get-PcagentDevinConfigText {
-    param([Parameter(Mandatory=$true)]$Target,[Parameter(Mandatory=$true)][string]$ClientId)
-    if ($ClientId -cnotmatch '^cli_[A-Za-z0-9_-]{43}$') { throw 'Devin 用のクライアント ID を確認できません。' }
-    $entry = [ordered]@{ type='http'; url="$($Target.Origin)/mcp"; oauthClientId=$ClientId; oauthScopes=@('mcp:read','mcp:write') }
-    return @{mcpServers=@{'pcagent-devin'=$entry}} | ConvertTo-Json -Depth 5
+function Get-PcagentDevinSetupFields {
+    param([Parameter(Mandatory=$true)]$Target,[string]$ClientId)
+    if ($ClientId -and $ClientId -cnotmatch '^cli_[A-Za-z0-9_-]{43}$') { throw 'Devin 用のクライアント ID を確認できません。' }
+    # Public, selectable fields for Devin's standalone MCP editor. This is
+    # not a plugin manifest and never supplies a secret or auth header.
+    return [pscustomobject]@{ ServerUrl="$($Target.Origin)/mcp"; ClientId=$ClientId;
+        Scopes='mcp:read mcp:write'; Callback='https://api.devin.ai/mcp/oauth/callback' }
 }
 
 

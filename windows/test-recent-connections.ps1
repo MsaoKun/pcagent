@@ -91,6 +91,23 @@ try {
     . ([scriptblock]::Create($prefix))
     Assert-True ($mcpGemini.Text -ceq 'Google/Gemini MCP 管理' -and $mcpDevin.Text -ceq 'Devin MCP 管理' -and $lblMcp.Text -like 'Gemini MCP:*') 'main screen clearly labels the managed Gemini instance'
     Assert-True ($gui -match 'Google/Gemini（HTTPS 443）.+Devin は別の接続先' -and $gui -match 'Gemini 新規連携を受付') 'modal identifies the HTTPS 443 scope before enrollment'
+    # Use the main button to show the real provider menu; mock only handlers.
+    & {
+        function Show-McpDialog { $script:menuProvider = 'Gemini' }
+        function Show-DevinMcpTargetPicker { $script:menuProvider = 'Devin' }
+        $script:menuProvider = ''
+        $form.Show()
+        $buttonClick = [System.Windows.Forms.Button].GetMethod('OnClick', [Reflection.BindingFlags]'NonPublic,Instance')
+        try {
+            [void]$buttonClick.Invoke($btnMcp,@([EventArgs]::Empty))
+            Assert-True ($mcpMenu.Visible) 'main MCP button opens the actual provider menu'
+            $mcpGemini.PerformClick()
+            Assert-True ($script:menuProvider -ceq 'Gemini') 'Google/Gemini menu item stays on existing dialog'
+            $mcpDevin.PerformClick()
+            Assert-True ($script:menuProvider -ceq 'Devin') 'Devin menu item opens the distinct target picker'
+        } finally { $mcpMenu.Close(); $form.Hide() }
+    }
+
     Assert-True ($form.AutoScroll -and $form.FormBorderStyle -eq 'Sizable') 'resize and scrolling preserved'
     Assert-True ($form.ClientSize.Height -eq ($lblStatus.Bottom + 10) -and $form.ClientSize.Height -lt 716) 'compact initial height and bottom margin'
     Assert-True ($lblStatus.Height -eq (2 * $lblStatus.Font.Height + 2) -and $lblStatus.AutoEllipsis) 'bounded two-line status'
@@ -247,10 +264,14 @@ try {
     $script:DevPermit = $false
     $script:DevConsent = ''
     $script:DevAccept = $false
+    $script:DevAtCapacity = $false
+    $script:DevCopiedField = ''
+    function Set-McpGuiClipboard { param($Value); $script:DevCopiedField = $Value }
     function Confirm-PcagentDevinTarget {
         param($Target)
         if ($script:DevInspectorFails) { throw 'synthetic target changed' }
-        [pscustomobject]@{mode='devin-files';origin=$Target.Origin;client_id=$script:DevClient;accepting=$script:DevAccept}
+        $policy = if (-not $script:DevAccept) { 'closed' } elseif ($script:DevAtCapacity) { 'full' } else { 'accepting' }
+        [pscustomobject]@{mode='devin-files';origin=$Target.Origin;client_id=$script:DevClient;accepting=($policy -ceq 'accepting');enrollment=$policy}
     }
     function Invoke-PcagentDevinStoreAdmin {
         param([string]$Action,$Target,[string]$Id)
@@ -273,14 +294,23 @@ try {
         $de.Form.Show()
         [System.Windows.Forms.Application]::DoEvents()
         Refresh-McpDialog
-        Assert-True ($de.Provision.Enabled -and -not $de.Open.Enabled -and -not $de.CopyConfig.Enabled -and -not $de.Approve.Enabled) 'verified Devin initial setup is gated'
+        Assert-True ($de.Provision.Enabled -and -not $de.Open.Enabled -and -not $de.CopyClient.Enabled -and -not $de.Approve.Enabled) 'verified Devin initial setup is gated'
         [void]$handler.Invoke($de.Provision,@([EventArgs]::Empty))
         Assert-True ($script:DevCalls.Count -eq 0) 'client creation still needs explicit confirmation'
         $script:DevPermit = $true
         [void]$handler.Invoke($de.Provision,@([EventArgs]::Empty))
-        Assert-True ($script:DevCalls[-1] -ceq 'provision-devin-files:' -and $de.Open.Enabled -and $de.CopyConfig.Enabled) 'client created in selected Devin instance'
+        Assert-True ($script:DevCalls[-1] -ceq 'provision-devin-files:' -and $de.Open.Enabled -and $de.CopyClient.Enabled) 'client created in selected Devin instance'
+        Assert-True ($de.ScopeNote.Text -match 'Personal.+HTTP.+OAuth' -and $de.ScopeNote.Text -match 'Client Secret は空欄') 'standalone workflow explains exact form fields'
+        [void]$handler.Invoke($de.CopyUrl,@([EventArgs]::Empty))
+        Assert-True ($script:DevCopiedField -ceq "$($target.Origin)/mcp") 'standalone URL button copies only the exact endpoint'
+        [void]$handler.Invoke($de.CopyClient,@([EventArgs]::Empty))
+        Assert-True ($script:DevCopiedField -ceq $script:DevClient -and $de.ClientId.Text -ceq $script:DevClient) 'standalone Client ID is selectable and copied without a manifest or secret'
         [void]$handler.Invoke($de.Open,@([EventArgs]::Empty))
         Assert-True ($script:DevCalls[-1] -ceq 'open:' -and $de.Runtime.Text -match '受付中') 'actual Devin button opens only its dedicated fixture'
+        $script:DevAtCapacity = $true
+        [void]$handler.Invoke($de.Open,@([EventArgs]::Empty))
+        Assert-True ($de.Runtime.Text -match '上限' -and $de.Status.Text -match '要求しました' -and $de.Status.Text -notmatch '5分間受け付けます') 'completed open command does not falsely show accepting when at capacity'
+        $script:DevAtCapacity = $false
         $reqId = 'req_' + ('q' * 43)
         $script:DevRows = @([pscustomobject]@{ request_id=$reqId; client_id=$script:DevClient;
             redirect_uri='https://api.devin.ai/mcp/oauth/callback'; scope='mcp:read mcp:write'; capability='file operations only'; expiry='' })
@@ -323,14 +353,14 @@ try {
             try {
                 $layout.Form.Font = $scaled
                 $layout.Form.ClientSize = New-Object System.Drawing.Size(350,235)
-                foreach ($control in @($layout.Provision,$layout.CopyConfig,$layout.Apply,$layout.Open,$layout.CloseEnrollment,$layout.Refresh,$layout.Approve,$layout.Deny,$layout.Revoke,$layout.Close)) {
+                foreach ($control in @($layout.Provision,$layout.CopyUrl,$layout.CopyClient,$layout.Apply,$layout.Open,$layout.CloseEnrollment,$layout.Refresh,$layout.Approve,$layout.Deny,$layout.Revoke,$layout.Close)) {
                     if ($control) { $control.Enabled = $true }
                 }
                 $layout.Form.Show()
                 [System.Windows.Forms.Application]::DoEvents()
                 $panel = $layout.Layout.Scroll
                 Assert-True ($panel.VerticalScroll.Visible -and -not $panel.HorizontalScroll.Visible) "$provider $percent percent wraps controls without horizontal clipping"
-                foreach ($control in @($layout.Provision,$layout.CopyConfig,$layout.Apply,$layout.Open,$layout.CloseEnrollment,$layout.Refresh,$layout.Approve,$layout.Deny,$layout.Revoke,$layout.Close)) {
+                foreach ($control in @($layout.Provision,$layout.CopyUrl,$layout.CopyClient,$layout.Apply,$layout.Open,$layout.CloseEnrollment,$layout.Refresh,$layout.Approve,$layout.Deny,$layout.Revoke,$layout.Close)) {
                     if (-not $control) { continue }
                     $panel.ScrollControlIntoView($control)
                     [System.Windows.Forms.Application]::DoEvents()

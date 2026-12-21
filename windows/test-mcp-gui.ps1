@@ -207,6 +207,16 @@ try {
     $target = $target[0]
     Assert-Equal $target.Origin $devOrigin 'origin copied from selected dedicated process, not inferred 443'
     Assert-Equal $target.DataDir $devData 'quoted local data path preserved'
+    $shortArgs = $devArgs.Clone()
+    $shortArgs[0] = 'pcagent-devin-files.exe'
+    $script:MockDevin.CommandLine = Join-NativeArguments $shortArgs
+    $shortTarget = @(Get-PcagentDevinTargets)
+    Assert-Equal $shortTarget.Count 1 'normal Windows basename argv0 accepted with independently verified image and PID'
+    Assert-Equal (Test-PcagentSameDevinBinding $target $shortTarget[0]) $true 'basename still binds the same exact process, origin and private store'
+    $otherArgs = $devArgs.Clone()
+    $otherArgs[0] = Join-Path (Join-Path $root 'different') 'pcagent-devin-files.exe'
+    $script:MockDevin.CommandLine = Join-NativeArguments $otherArgs
+    Assert-Equal @(Get-PcagentDevinTargets).Count 0 'a supplied full image path must match the observed image'
     foreach ($bad in @(
         ($baseDevinCommand + ' --listen 127.0.0.1:19999'),
         ($baseDevinCommand -replace '127\.0\.0\.1:19888','0.0.0.0:19888'),
@@ -225,14 +235,16 @@ try {
     $script:MockDevMetadata | Add-Member -NotePropertyName registration_endpoint -NotePropertyValue "$devOrigin/oauth/register"
     Assert-Equal @(Get-PcagentDevinTargets).Count 0 'listener advertising dynamic registration is not Devin files mode'
     $script:MockDevMetadata.PSObject.Properties.Remove('registration_endpoint')
-    $script:AdminOutput = '{"mode":"devin-files","origin":"' + $devOrigin + '","client_id":"cli_' + ('c' * 43) + '","accepting":false}'
+    $script:AdminOutput = '{"mode":"devin-files","origin":"' + $devOrigin + '","client_id":"cli_' + ('c' * 43) + '","accepting":false,"enrollment":"closed"}'
     $status = Confirm-PcagentDevinTarget -Target $target
     Assert-Equal $status.accepting $false 'verified dedicated status'
     Assert-Equal $script:Calls[-1].Path (Get-ExePath 'pcagent.exe') 'only shipped native admin executed'
     Assert-Equal ($script:Calls[-1].Args -join '|') ("admin|mcp|--data-dir|$devData|--public-url|$devOrigin|--require-mode|devin-files|status") 'dedicated mode required within transaction'
-    $copy = Get-PcagentDevinConfigText -Target $target -ClientId $status.client_id | ConvertFrom-Json
-    Assert-Equal $copy.mcpServers.'pcagent-devin'.url "$devOrigin/mcp" 'copy uses exact dedicated origin'
-    Assert-Equal ($copy.mcpServers.'pcagent-devin'.oauthScopes -join ' ') 'mcp:read mcp:write' 'copy uses existing allowed scopes'
+    $fields = Get-PcagentDevinSetupFields -Target $target -ClientId $status.client_id
+    Assert-Equal $fields.ServerUrl "$devOrigin/mcp" 'standalone Server URL uses exact dedicated origin'
+    Assert-Equal $fields.ClientId $status.client_id 'standalone exposes only the public client ID'
+    Assert-Equal $fields.Scopes 'mcp:read mcp:write' 'standalone consent retains existing allowed scopes'
+    Assert-Equal @($fields.PSObject.Properties).Count 4 'no secret or manifest embedded in standalone setup fields'
     $script:MockDevin.CreationDate = $script:MockDevin.CreationDate.AddSeconds(1)
     $count = $script:Calls.Count
     Assert-Throws { Confirm-PcagentDevinTarget -Target $target } 'replacement process requires explicit selection'

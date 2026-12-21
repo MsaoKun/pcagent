@@ -181,7 +181,7 @@ $mcpGemini.Add_Click({ Show-McpDialog })
 $mcpDevin.Add_Click({ Show-DevinMcpTargetPicker })
 $btnMcp.Add_Click({
     if (Test-ServerActionBusy) { Set-Status 'サーバー操作中です'; return }
-    $mcpMenu.Show($btnMcp, [System.Windows.Forms.ToolStripDropDownDirection]::BelowRight)
+    $mcpMenu.Show($btnMcp, (New-Object System.Drawing.Point(0,$btnMcp.Height)))
 })
 $form.Controls.Add($btnMcp)
 $script:rowY += 36
@@ -738,8 +738,9 @@ function Update-McpDialogButtons {
     if ($d.DevinTarget) {
         $ready = $null -ne $d.DevinStatus -and $d.ListValid
         $d.Provision.Enabled = $idle -and $ready -and -not $d.DevinStatus.client_id
-        $d.CopyConfig.Enabled = $idle -and $ready -and [bool]$d.DevinStatus.client_id
-        $d.Open.Enabled = $d.CopyConfig.Enabled
+        $d.CopyUrl.Enabled = $idle -and $ready
+        $d.CopyClient.Enabled = $idle -and $ready -and [bool]$d.DevinStatus.client_id
+        $d.Open.Enabled = $d.CopyClient.Enabled
     } else {
         $d.EnabledBox.Enabled = $idle -and $stopped
         $d.Apply.Enabled = $d.EnabledBox.Enabled -and ($d.EnabledBox.Checked -ne $d.Configured)
@@ -772,7 +773,12 @@ function Refresh-McpDialog {
             $status = Confirm-PcagentDevinTarget -Target $d.DevinTarget
             $rows = @(Invoke-PcagentDevinStoreAdmin -Action list -Target $d.DevinTarget)
             $d.DevinStatus = $status
-            $d.Runtime.Text = if ($status.accepting) { 'Devin 専用: 新規認可を受付中' } else { 'Devin 専用: 新規認可の受付停止中（既存連携は別）' }
+            $d.ClientId.Text = $status.client_id
+            $d.Runtime.Text = switch ($status.enrollment) {
+                'accepting' { 'Devin 専用: 新規認可を受付中' }
+                'full' { 'Devin 専用: 未処理のリクエストが上限に達し、新規認可を受付できません' }
+                'closed' { 'Devin 専用: 新規認可の受付停止中（既存連携は別）' }
+            }
             $canList = $true
         } else {
             $cfg = Get-PcagentConfig
@@ -829,7 +835,7 @@ function Refresh-McpDialog {
         }
     } catch {
         $d.ListValid = $false
-        if ($d.DevinTarget) { $d.DevinStatus = $null; $d.Runtime.Text = 'Devin 専用: 選択した稼働先を確認できません' }
+        if ($d.DevinTarget) { $d.DevinStatus = $null; $d.ClientId.Clear(); $d.Runtime.Text = 'Devin 専用: 選択した稼働先を確認できません' }
         $d.List.Items.Clear()
         $d.Status.Text = "確認失敗: $($_.Exception.Message)"
     } finally {
@@ -841,6 +847,11 @@ function Refresh-McpDialog {
 function Confirm-McpDialogMessage {
     param($Owner,[string]$Message,[string]$Title)
     return ([System.Windows.Forms.MessageBox]::Show($Owner,$Message,$Title,'YesNo','Warning','Button2') -eq [System.Windows.Forms.DialogResult]::Yes)
+}
+
+function Set-McpGuiClipboard {
+    param([string]$Value)
+    [System.Windows.Forms.Clipboard]::SetText($Value)
 }
 
 function Invoke-McpDialogAction {
@@ -857,10 +868,16 @@ function Invoke-McpDialogAction {
         if ($d.DevinTarget) {
             if (-not $d.ListValid -or $Action -eq 'apply') { throw 'Devin の管理対象を確認できません。' }
             $initial = Confirm-PcagentDevinTarget -Target $d.DevinTarget
-            if ($Action -eq 'copy') {
-                $config = Get-PcagentDevinConfigText -Target $d.DevinTarget -ClientId $initial.client_id
-                [System.Windows.Forms.Clipboard]::SetText($config)
-                $d.Status.Text = 'Devin 用の設定をコピーしました。Devin 側の個人用 MCP 設定に登録してください。'
+            if ($Action -in @('copy-url','copy-client')) {
+                $fields = Get-PcagentDevinSetupFields -Target $d.DevinTarget -ClientId $initial.client_id
+                if ($Action -eq 'copy-url') {
+                    Set-McpGuiClipboard $fields.ServerUrl
+                    $d.Status.Text = 'Server URL をコピーしました。Devin の HTTP 設定の URL 欄に貼り付けてください。'
+                } else {
+                    if (-not $fields.ClientId) { throw '先に Devin 用のクライアント ID を作成してください。' }
+                    Set-McpGuiClipboard $fields.ClientId
+                    $d.Status.Text = '公開クライアント ID をコピーしました。Devin の OAuth credentials に貼り付けてください。'
+                }
                 return
             }
             if ($Action -eq 'provision-devin-files') {
@@ -920,9 +937,9 @@ function Invoke-McpDialogAction {
             [void](Invoke-PcagentMcpAdmin -Action $Action -Id $id -Config $cfg -Origin $actual)
         }
         $d.Status.Text = switch ($Action) {
-            'provision-devin-files' { 'Devin 用のクライアント ID を作成しました。「Devin 用設定をコピー」へ進めます。' }
+            'provision-devin-files' { 'Devin 用のクライアント ID を作成しました。URL と ID をそれぞれコピーできます。' }
             'open' {
-                if ($d.DevinTarget) { 'Devin 専用の新規認可を5分間受け付けます。Devin 側でセットアップし、元の Request ID を確認してください。' }
+                if ($d.DevinTarget) { 'Devin 専用の受付開始を要求しました。上の状態が「受付中」になってから Devin の Connect を押してください。' }
                 else { 'Gemini 用の新規連携を5分間受け付けます。上の URL は Gemini 用です。Devin の受付は変わりません。' }
             }
             'close' { "$label の新規連携の受付を停止しました。" }
@@ -946,6 +963,7 @@ function New-McpScrollableForm {
     $dialog.Text = $Title
     $dialog.StartPosition = 'CenterParent'
     $dialog.FormBorderStyle = 'Sizable'
+    $dialog.AutoScaleMode = 'Font'
     $dialog.MinimizeBox = $false
     $dialog.ShowInTaskbar = $false
     $dialog.MinimumSize = New-Object System.Drawing.Size(320,230)
@@ -1031,7 +1049,7 @@ function New-McpDialogControls {
     $layout = New-McpScrollableForm -Title "pcagent — $provider MCP 管理"
     $d = [pscustomobject]@{ Form=$layout.Form; Layout=$layout; Origin=$Origin; DataDir=$DataDir; Configured=$Configured; Busy=$false; ListValid=$false;
         DevinTarget=$DevinTarget; DevinStatus=$null; EnabledBox=$null; Apply=$null; Runtime=$null; Url=$null; ScopeNote=$null; List=$null; Detail=$null; Status=$null;
-        Provision=$null; CopyConfig=$null; Open=$null; CloseEnrollment=$null; Approve=$null; Deny=$null; Revoke=$null; Refresh=$null; Close=$null }
+        Provision=$null; ClientId=$null; CopyUrl=$null; CopyClient=$null; Open=$null; CloseEnrollment=$null; Approve=$null; Deny=$null; Revoke=$null; Refresh=$null; Close=$null }
     if (-not $DevinTarget) {
         $d.EnabledBox = New-Object System.Windows.Forms.CheckBox
         $d.EnabledBox.Text = 'Gemini MCP を有効にする（停止中に変更）'
@@ -1048,7 +1066,7 @@ function New-McpDialogControls {
     $d.Url.AccessibleName = "$provider 用の公開 URL"
     Add-McpFormRow $layout $d.Url
     $note = if ($DevinTarget) {
-        '1. クライアント ID がなければ作成し、Devin 用の設定をコピー。 2. 受付を開始し、Devin の個人用 MCP に登録してセットアップ。 3. 元の画面の Request ID・権限と照合してから承認。'
+        'Devin の Customize → MCPs → Personal で New MCP を追加し、HTTP・OAuth を選びます。Server URL と OAuth credentials の Client ID は下のボタンからコピーできます。Client Secret は空欄、Access は Personal。保存後、ここで受付を開始し、Devin の Connect を押してください。'
     } else { '対象は Google/Gemini（HTTPS 443）です。Devin は別の接続先で、この画面では受付・承認できません。' }
     $d.ScopeNote = New-McpFormLabel $note
     Add-McpFormRow $layout $d.ScopeNote
@@ -1057,8 +1075,15 @@ function New-McpDialogControls {
     if ($DevinTarget) {
         $d.Provision = Add-McpFormButton $prepare 'クライアント ID 作成'
         $d.Provision.Add_Click({ Invoke-McpDialogAction 'provision-devin-files' })
-        $d.CopyConfig = Add-McpFormButton $prepare 'Devin 用設定をコピー'
-        $d.CopyConfig.Add_Click({ Invoke-McpDialogAction 'copy' })
+        $d.ClientId = New-Object System.Windows.Forms.TextBox
+        $d.ClientId.ReadOnly = $true
+        $d.ClientId.AccessibleName = 'Devin 用の公開 OAuth Client ID'
+        Add-McpFormRow $layout (New-McpFormLabel 'OAuth credentials に入力する公開 Client ID（Client Secret 不要）')
+        Add-McpFormRow $layout $d.ClientId
+        $d.CopyUrl = Add-McpFormButton $prepare 'Server URL をコピー'
+        $d.CopyUrl.Add_Click({ Invoke-McpDialogAction 'copy-url' })
+        $d.CopyClient = Add-McpFormButton $prepare 'Client ID をコピー'
+        $d.CopyClient.Add_Click({ Invoke-McpDialogAction 'copy-client' })
     } else {
         $d.Apply = Add-McpFormButton $prepare '設定保存'
         $d.Apply.Add_Click({ Invoke-McpDialogAction 'apply' })
@@ -1107,7 +1132,7 @@ function New-McpDialogControls {
 
     $d.Status = New-McpFormLabel "$provider の受付は開始後5分間有効です。"
     Add-McpFormRow $layout $d.Status
-    foreach ($button in @($d.Provision,$d.CopyConfig,$d.Apply,$d.Open,$d.CloseEnrollment,$d.Approve,$d.Deny,$d.Revoke)) {
+    foreach ($button in @($d.Provision,$d.CopyUrl,$d.CopyClient,$d.Apply,$d.Open,$d.CloseEnrollment,$d.Approve,$d.Deny,$d.Revoke)) {
         if ($button) { $button.Enabled = $false }
     }
     Resize-McpScrollableForm $layout.Scroll
@@ -1238,6 +1263,7 @@ finally {
     $timer.Stop()
     $timer.Dispose()
     $statusTip.Dispose()
+    $mcpMenu.Dispose()
     if ($null -ne $script:Worker) {
         try { $script:Worker.Pipeline.Stop() } catch { }
         $script:Worker.Pipeline.Dispose()

@@ -295,13 +295,13 @@ func TestPersistentVerifiedDevinAdmin(t *testing.T) {
 	status := func() map[string]any {
 		t.Helper()
 		var data map[string]any
-		if err := json.Unmarshal([]byte(admin("status")), &data); err != nil || len(data) != 4 ||
+		if err := json.Unmarshal([]byte(admin("status")), &data); err != nil || len(data) != 5 ||
 			data["mode"] != "devin-files" || data["origin"] != origin {
 			t.Fatal("unexpected status response")
 		}
 		return data
 	}
-	if wrong := status(); wrong["client_id"] != "" || wrong["accepting"] != false || !bytes.Equal(raw, h.raw()) {
+	if wrong := status(); wrong["client_id"] != "" || wrong["accepting"] != false || wrong["enrollment"] != "closed" || !bytes.Equal(raw, h.raw()) {
 		t.Fatal("new Devin fixture did not have a read-only closed status")
 	}
 	if _, err := AdminPersistentForMode("https://different.invalid:8443", dir, "devin-files", []string{"open"}); err == nil {
@@ -316,7 +316,7 @@ func TestPersistentVerifiedDevinAdmin(t *testing.T) {
 		t.Fatal("local client could not be read back")
 	}
 	admin("open")
-	if status()["accepting"] != true {
+	if current := status(); current["accepting"] != true || current["enrollment"] != "accepting" {
 		t.Fatal("Devin enrollment not opened")
 	}
 	h.request("POST", "/oauth/register", "{}", "application/json", "", 404)

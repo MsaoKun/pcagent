@@ -105,7 +105,9 @@ MCP（任意・既定 OFF）
   Google/Gemini 用はサーバー停止中に「MCP 管理…」→「Google/Gemini MCP 管理」→有効化→設定保存し、従来の起動ボタンを押します。
   表示された HTTPS 443 の /mcp URL を端末側 Gemini のカスタムアプリに登録します。「Gemini 新規連携を受付」は5分間。
   Devin は別の接続先です。「MCP 管理…」→「Devin MCP 管理」で稼働先を明示的に選びます。
-  クライアント ID がなければ作成し、「Devin 用設定をコピー」します。Devin の受付開始後、Devin 側の個人用 MCP に貼り付け、セットアップします。
+  クライアント ID がなければ作成します。Devin の Customize → MCPs → Personal → New MCP で、HTTP・OAuth を選択します。
+  Server URL と OAuth credentials の Client ID を GUI のボタンから個別にコピーします。Client Secret は空欄、Access は Personal です。
+  保存後、GUI で受付を開始してから Devin 側の Connect を押します。
   元の画面に出た Request ID、接続先、Callback、権限を照合してから承認します。Devin 専用の状態・受付・失効は Google に影響しません。
   Devin 用の別サービス・HTTPS 公開は既に設定済みである必要があります。GUI は起動設定や公開を追加しません。
   小さい画面では管理ダイアログの縦スクロールと Tab キーを使えます。
