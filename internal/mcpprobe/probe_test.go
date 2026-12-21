@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -322,4 +323,67 @@ func TestScopeNegotiation(t *testing.T) {
 	f.Del("scope")
 	restored:=obj(t,h.exchange(f,200));if restored["scope"]!=allScopes{t.Fatal("refresh did not preserve original grant scope")}
 	h.call(restored["access_token"].(string),"tools/call",`{"name":"check_connection","arguments":{}}`,200)
+}
+
+func TestOAuthClosedAuthorizationIdentifiesDedicatedListener(t *testing.T) {
+	for _, name := range []string{"Google", "Devin closed", "Devin at capacity"} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			isDevin := name != "Google"
+			callback := redirect
+			var clientID string
+			if isDevin {
+				h.p.devinFilesOnly, h.p.devinFilesStore = true, true
+				callback = devinCallback
+				raw, err := h.p.provisionDevinFiles()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var data map[string]string
+				if err := json.Unmarshal([]byte(raw), &data); err != nil {
+					t.Fatal(err)
+				}
+				clientID = data["client_id"]
+				if clientID == "" {
+					t.Fatal("test client not provisioned")
+				}
+				if name == "Devin at capacity" {
+					h.p.Command([]string{"open"})
+					for i := 0; i < maxPending; i++ {
+						h.p.pending[hash(fmt.Sprint(i))] = pending{Expires: h.p.now().Add(time.Minute)}
+					}
+				}
+				h.req("POST", "/oauth/register", "{}", "application/json", "", 404)
+			} else {
+				h.p.Command([]string{"open"})
+				clientID = h.register("none")["client_id"].(string)
+				h.p.Command([]string{"close"})
+			}
+			const fakeState = "example-state-must-not-be-returned"
+			query := url.Values{
+				"client_id": {clientID}, "redirect_uri": {callback}, "resource": {origin + "/mcp"},
+				"scope": {scope}, "response_type": {"code"}, "state": {fakeState},
+				"code_challenge_method": {"S256"}, "code_challenge": {strings.Repeat("a", 43)},
+			}
+			before := len(h.p.pending)
+			res := h.req("GET", "/oauth/authorize?"+query.Encode(), "", "", "", 429)
+			got := obj(t, res)
+			if got["error"] != "registration_closed" || res.Header().Get("Location") != "" ||
+				res.Header().Get("Cache-Control") != "no-store" || len(h.p.pending) != before {
+				t.Fatal("authorization refusal contract changed")
+			}
+			if !isDevin {
+				if len(got) != 1 {
+					t.Fatal("Google refusal response changed")
+				}
+				return
+			}
+			if got["error_description"] != "This Devin MCP endpoint is not accepting new authorization. The Google/Gemini setup window does not control it." {
+				t.Fatal("dedicated endpoint refusal lacks a clear explanation")
+			}
+			if body := res.Body.String(); len(got) != 2 || strings.Contains(body, fakeState) || strings.Contains(body, clientID) || strings.Contains(body, callback) {
+				t.Fatal("response includes unexpected fields or request data")
+			}
+		})
+	}
 }

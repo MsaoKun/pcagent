@@ -164,14 +164,14 @@ $btnStop.Add_Click({ Request-ServerAction ([string]$btnStop.Tag) })
 $form.Controls.Add($btnStop)
 
 $lblMcp = New-Object System.Windows.Forms.Label
-$lblMcp.Text = 'MCP: 確認中'
+$lblMcp.Text = 'Gemini MCP: 確認中'
 $lblMcp.Location = New-Object System.Drawing.Point(244, $script:rowY)
 $lblMcp.Size = New-Object System.Drawing.Size(126, 28)
 $lblMcp.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
 $form.Controls.Add($lblMcp)
 
 $btnMcp = New-Object System.Windows.Forms.Button
-$btnMcp.Text = 'MCP 管理'
+$btnMcp.Text = 'Gemini MCP 管理'
 $btnMcp.Location = New-Object System.Drawing.Point(374, $script:rowY)
 $btnMcp.Size = New-Object System.Drawing.Size(130, 28)
 $btnMcp.Add_Click({
@@ -703,17 +703,18 @@ function Complete-StatusWorker {
 }
 
 
-# ---------------------------------------------------------------- MCP 管理（メイン画面の高さは変更しない）
+# ---------------------------------------------------------------- Google/Gemini MCP 管理（メイン画面の高さは変更しない）
 function Update-McpIndicator {
     $view = if ($script:LastSnapshot) { $script:LastSnapshot.Mcp } else { $null }
     $lblMcp.ForeColor = [System.Drawing.Color]::DimGray
-    $lblMcp.Text = if (-not $view) { 'MCP: 不明' }
-        elseif ($view.State -eq 'stopped') { if ($view.Configured) { 'MCP: 次回 ON' } else { 'MCP: OFF' } }
-        elseif ($view.State -eq 'on' -and $view.Configured) { 'MCP: ON' }
-        elseif ($view.State -eq 'off' -and -not $view.Configured) { 'MCP: OFF' }
-        else { 'MCP: 要確認' }
-    if ($view -and $view.State -eq 'on') { $lblMcp.ForeColor = [System.Drawing.Color]::DarkGreen }
-    if ($lblMcp.Text -eq 'MCP: 要確認') { $lblMcp.ForeColor = [System.Drawing.Color]::DarkOrange }
+    $stateText = if (-not $view) { '不明' }
+        elseif ($view.State -eq 'stopped') { if ($view.Configured) { '次回 ON' } else { 'OFF' } }
+        elseif ($view.State -eq 'on' -and $view.Configured) { 'ON' }
+        elseif ($view.State -eq 'off' -and -not $view.Configured) { 'OFF' }
+        else { '要確認' }
+    $lblMcp.Text = "Gemini MCP: $stateText"
+    if ($stateText -eq 'ON') { $lblMcp.ForeColor = [System.Drawing.Color]::DarkGreen }
+    if ($stateText -eq '要確認') { $lblMcp.ForeColor = [System.Drawing.Color]::DarkOrange }
 }
 
 function Get-McpSelectedRow {
@@ -760,7 +761,7 @@ function Refresh-McpDialog {
         if (-not (Test-PcagentSameFolder $cfg['DATA_DIR'] $d.DataDir)) { throw 'データフォルダが変わりました。管理画面を開き直してください' }
         $configured = $cfg['MCP_ENABLED'] -eq 'true'
         if ($configured -ne $d.Configured) { $d.Configured = $configured; $d.EnabledBox.Checked = $configured }
-        $d.Runtime.Text = if ($view) { "稼働状態: $($view.State)   /   設定: $(if ($configured) { 'ON' } else { 'OFF' })" } else { '稼働状態: 不明' }
+        $d.Runtime.Text = if ($view) { "Gemini 用: $($view.State)   /   設定: $(if ($configured) { 'ON' } else { 'OFF' })" } else { 'Gemini 用: 稼働状態不明' }
         if ($view -and $view.Origin -and $view.Origin -cne $d.Origin) { throw '公開 URL が変わりました。管理画面を開き直してください' }
         $rows = @()
         $exists = Test-Path -LiteralPath (Join-Path $d.DataDir 'oauth.json') -PathType Leaf
@@ -800,8 +801,8 @@ function Refresh-McpDialog {
             }
         } finally { $d.List.EndUpdate() }
         $d.ListValid = $canList
-        if (-not $canList) { $d.Status.Text = '連携ストアは未作成です。MCP を有効にしてサーバーを起動してください。' }
-        elseif ($d.Status.Text -like '確認失敗:*' -or $d.Status.Text -like '連携ストアは未作成*') { $d.Status.Text = '一覧を更新しました。' }
+        if (-not $canList) { $d.Status.Text = 'Gemini 用の連携ストアは未作成です。Gemini MCP を有効にしてサーバーを起動してください。' }
+        elseif ($d.Status.Text -like '確認失敗:*' -or $d.Status.Text -like '*連携ストアは未作成*') { $d.Status.Text = 'Gemini 用の連携一覧を更新しました。' }
     } catch {
         $d.ListValid = $false
         $d.List.Items.Clear()
@@ -827,7 +828,7 @@ function Invoke-McpDialogAction {
         if ($Action -eq 'apply') {
             $enable = $d.EnabledBox.Checked
             if ($enable) {
-                $answer = [System.Windows.Forms.MessageBox]::Show($d.Form, 'MCP を有効にすると、新規に承認した連携は要求された権限に応じて PC のファイル操作・コマンド実行ができます。既存 pcctl と同じ信頼モデルで、サンドボックスではありません。設定を保存しますか？', 'MCP 有効化', 'YesNo', 'Warning')
+                $answer = [System.Windows.Forms.MessageBox]::Show($d.Form, 'Gemini MCP を有効にすると、新規に承認した連携は要求された権限に応じて PC のファイル操作・コマンド実行ができます。既存 pcctl と同じ信頼モデルで、サンドボックスではありません。設定を保存しますか？', 'Gemini MCP 有効化', 'YesNo', 'Warning')
                 if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
             }
             if (Test-ServerActionBusy) { throw 'サーバー操作中です' }
@@ -846,12 +847,12 @@ function Invoke-McpDialogAction {
                 $message = "ブラウザの Request ID と一致することを確認してください。" + [Environment]::NewLine + [Environment]::NewLine +
                     "Request ID: $id" + [Environment]::NewLine + "Client ID: $($row.client_id)" + [Environment]::NewLine +
                     "Callback: $($row.redirect_uri)" + [Environment]::NewLine + "scope: $($row.scope)" + [Environment]::NewLine + "権限: $($row.capability)"
-                if ([System.Windows.Forms.MessageBox]::Show($d.Form,$message,'MCP 承認','YesNo','Warning') -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+                if ([System.Windows.Forms.MessageBox]::Show($d.Form,$message,'Gemini MCP 承認','YesNo','Warning') -ne [System.Windows.Forms.DialogResult]::Yes) { return }
             }
         } elseif ($Action -eq 'revoke') {
             if (-not $row -or -not $row.grant_id -or $row.revoked -cne 'false') { throw '有効な Grant を選択してください' }
             $id = [string]$row.grant_id
-            if ([System.Windows.Forms.MessageBox]::Show($d.Form,("Grant を失効させますか？ 後続の呼び出しは拒否されます。受理済みのジョブは自動停止しません。" + [Environment]::NewLine + $id),'MCP 失効','YesNo','Warning') -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+            if ([System.Windows.Forms.MessageBox]::Show($d.Form,("Grant を失効させますか？ 後続の呼び出しは拒否されます。受理済みのジョブは自動停止しません。" + [Environment]::NewLine + $id),'Gemini MCP 失効','YesNo','Warning') -ne [System.Windows.Forms.DialogResult]::Yes) { return }
         }
         if (Test-ServerActionBusy) { throw 'サーバー操作中です' }
         $actual = Get-PcagentMcpOrigin
@@ -863,11 +864,11 @@ function Invoke-McpDialogAction {
         }
         [void](Invoke-PcagentMcpAdmin -Action $Action -Id $id -Config $cfg -Origin $actual)
         $d.Status.Text = switch ($Action) {
-            'open' { '新規連携を5分間受け付けます。端末のブラウザから /mcp を登録してください。' }
-            'close' { '新規連携の受付を停止しました。' }
-            'approve' { '承認しました。元のブラウザで連携を完了してください。' }
-            'deny' { 'リクエストを拒否しました。' }
-            'revoke' { 'Grant を失効しました。' }
+            'open' { 'Gemini 用の新規連携を5分間受け付けます。上の URL は Gemini 用です。Devin の受付は変わりません。' }
+            'close' { 'Gemini 用の新規連携の受付を停止しました。' }
+            'approve' { 'Gemini 用のリクエストを承認しました。元のブラウザで連携を完了してください。' }
+            'deny' { 'Gemini 用のリクエストを拒否しました。' }
+            'revoke' { 'Gemini 用の Grant を失効しました。' }
         }
     } catch { $d.Status.Text = "確認失敗: $($_.Exception.Message)" }
     finally {
@@ -882,8 +883,8 @@ function Show-McpDialog {
     $view = if ($script:LastSnapshot) { $script:LastSnapshot.Mcp } else { $null }
     $origin = if ($view) { [string]$view.Origin } else { '' }
     $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = 'pcagent — MCP 管理'
-    $dlg.ClientSize = New-Object System.Drawing.Size(670, 455)
+    $dlg.Text = 'pcagent — Google/Gemini MCP 管理'
+    $dlg.ClientSize = New-Object System.Drawing.Size(670, 479)
     $dlg.StartPosition = 'CenterParent'
     $dlg.FormBorderStyle = 'FixedDialog'
     $dlg.MinimizeBox = $false
@@ -897,7 +898,7 @@ function Show-McpDialog {
             Open=$null; CloseEnrollment=$null; Approve=$null; Deny=$null; Revoke=$null; Refresh=$null }
         $script:McpDialog = $d
         $d.EnabledBox = New-Object System.Windows.Forms.CheckBox
-        $d.EnabledBox.Text = 'MCP を有効にする（停止中に変更）'
+        $d.EnabledBox.Text = 'Gemini MCP を有効にする（停止中に変更）'
         $d.EnabledBox.Location = New-Object System.Drawing.Point(12,12)
         $d.EnabledBox.Size = New-Object System.Drawing.Size(310,26)
         $d.EnabledBox.Checked = $d.Configured
@@ -911,10 +912,16 @@ function Show-McpDialog {
         $urlLabel.Location = New-Object System.Drawing.Point(12,66)
         $urlLabel.Size = New-Object System.Drawing.Size(644,23)
         $urlLabel.ReadOnly = $true
-        $urlLabel.Text = if ($origin) { "$origin/mcp" } else { '公開 URL 未確認' }
+        $urlLabel.Text = if ($origin) { "$origin/mcp" } else { 'Gemini 用の公開 URL 未確認' }
+        $urlLabel.AccessibleName = 'Gemini 用の公開 URL（HTTPS 443）'
         $dlg.Controls.Add($urlLabel)
+        $scopeNote = New-Object System.Windows.Forms.Label
+        $scopeNote.Text = '対象は Google/Gemini（HTTPS 443）です。Devin は別の接続先で、この画面では受付・承認できません。'
+        $scopeNote.Location = New-Object System.Drawing.Point(12,94)
+        $scopeNote.Size = New-Object System.Drawing.Size(644,21)
+        $dlg.Controls.Add($scopeNote)
         $d.List = New-Object System.Windows.Forms.ListView
-        $d.List.Location = New-Object System.Drawing.Point(12,125)
+        $d.List.Location = New-Object System.Drawing.Point(12,149)
         $d.List.Size = New-Object System.Drawing.Size(644,142)
         $d.List.View = 'Details'
         $d.List.FullRowSelect = $true
@@ -924,25 +931,25 @@ function Show-McpDialog {
         $dlg.Controls.Add($d.List)
         $d.List.Add_SelectedIndexChanged({ if ($script:McpDialog -and -not $script:McpDialog.Busy) { Update-McpDialogButtons } })
         $d.Detail = New-Object System.Windows.Forms.TextBox
-        $d.Detail.Location = New-Object System.Drawing.Point(12,273)
+        $d.Detail.Location = New-Object System.Drawing.Point(12,297)
         $d.Detail.Size = New-Object System.Drawing.Size(644,105)
         $d.Detail.Multiline = $true
         $d.Detail.ReadOnly = $true
         $d.Detail.ScrollBars = 'Vertical'
         $dlg.Controls.Add($d.Detail)
         $d.Status = New-Object System.Windows.Forms.Label
-        $d.Status.Location = New-Object System.Drawing.Point(12,417)
+        $d.Status.Location = New-Object System.Drawing.Point(12,441)
         $d.Status.Size = New-Object System.Drawing.Size(644,33)
-        $d.Status.Text = '受付開始後5分間有効。画面を閉じても期限まで継続します。'
+        $d.Status.Text = 'Gemini の受付は開始後5分間有効。画面を閉じても期限まで継続します。'
         $dlg.Controls.Add($d.Status)
         foreach ($spec in @(
             @('Apply','設定保存',330,12,105),
-            @('Open','新規連携を受付',12,94,146),
-            @('CloseEnrollment','受付停止',164,94,110),
-            @('Refresh','一覧更新',280,94,110),
-            @('Approve','承認',12,383,105),
-            @('Deny','拒否',123,383,105),
-            @('Revoke','Grant 失効',234,383,120)
+            @('Open','Gemini 新規連携を受付',12,118,186),
+            @('CloseEnrollment','受付停止',204,118,110),
+            @('Refresh','一覧更新',320,118,110),
+            @('Approve','承認',12,407,105),
+            @('Deny','拒否',123,407,105),
+            @('Revoke','Grant 失効',234,407,120)
         )) {
             $b = New-Object System.Windows.Forms.Button
             $b.Text = $spec[1]
@@ -961,7 +968,7 @@ function Show-McpDialog {
         $d.Revoke.Add_Click({ Invoke-McpDialogAction 'revoke' })
         $close = New-Object System.Windows.Forms.Button
         $close.Text = '閉じる'
-        $close.Location = New-Object System.Drawing.Point(551,383)
+        $close.Location = New-Object System.Drawing.Point(551,407)
         $close.Size = New-Object System.Drawing.Size(105,28)
         $close.Add_Click({ if ($script:McpDialog -and -not $script:McpDialog.Busy) { $script:McpDialog.Form.Close() } })
         $dlg.Controls.Add($close)

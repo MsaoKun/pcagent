@@ -62,7 +62,7 @@ try {
     }
     function Invoke-Captured {
         param($FilePath,$ArgumentList,$TimeoutMs,[switch]$Utf8Output)
-        $script:Calls += [pscustomobject]@{ Kind='native'; Args=@($ArgumentList); Utf8=[bool]$Utf8Output }
+        $script:Calls += [pscustomobject]@{ Kind='native'; Path=$FilePath; Args=@($ArgumentList); Utf8=[bool]$Utf8Output }
         if ($ArgumentList[0] -eq 'funnel') {
             $script:Funnel = 'on'
             return [pscustomobject]@{ ExitCode=0; Output=''; Error='' }
@@ -151,7 +151,11 @@ try {
         Assert-Throws { Invoke-PcagentMcpAdmin -Action list } 'invalid row fails closed'
     }
     $script:AdminOutput = '[]'
-    foreach ($action in @('open','close')) { [void](Invoke-PcagentMcpAdmin -Action $action) }
+    foreach ($action in @('open','close')) {
+        [void](Invoke-PcagentMcpAdmin -Action $action)
+        Assert-Equal $script:Calls[-1].Path (Get-ExePath 'pcagent.exe') 'enrollment targets the existing Gemini executable'
+        Assert-Equal ($script:Calls[-1].Args -join '|') ("admin|mcp|--data-dir|" + (Get-PcagentConfig)['DATA_DIR'] + "|--public-url|https://node.tail.ts.net|" + $action) 'enrollment targets only existing Gemini store and HTTPS 443'
+    }
     foreach ($action in @('approve','deny')) {
         [void](Invoke-PcagentMcpAdmin -Action $action -Id $id)
         Assert-Equal $script:Calls[-1].Args[-1] $id 'request id passed unchanged'
@@ -163,6 +167,9 @@ try {
     Assert-Throws { Invoke-PcagentMcpAdmin -Action approve -Id '--help' } 'invalid id'
     Assert-Throws { Invoke-PcagentMcpAdmin -Action open -Id $id } 'unexpected id'
     Assert-Throws { Invoke-PcagentMcpAdmin -Action list -Origin 'https://override.invalid' } 'invalid origin'
+    foreach ($action in @('list','open','close')) {
+        Assert-Throws { Invoke-PcagentMcpAdmin -Action $action -Origin 'https://node.tail.ts.net:8443' } 'no GUI management of the distinct Devin origin'
+    }
     Assert-Equal $script:Calls.Count $count 'invalid admin input never dispatched'
     $script:AdminExit = 1
     Assert-Throws { Invoke-PcagentMcpAdmin -Action list } 'native failure'

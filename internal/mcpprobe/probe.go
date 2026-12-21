@@ -327,7 +327,20 @@ func (p *Probe) authorize(w http.ResponseWriter,r *http.Request) {
 	if q.Get("response_type")!="code" || q.Get("code_challenge_method")!="S256" || !challengePattern.MatchString(q.Get("code_challenge")) || q.Get("state")=="" || len(q.Get("state"))>2048 {
 		p.event("authorize","invalid_parameters",cid,"","");fail(w,400,"invalid_request");return
 	}
-	if !p.now().Before(p.openUntil) || len(p.pending)>=maxPending{p.event("authorize","closed_or_full",cid,"","");fail(w,429,"registration_closed");return}
+	if !p.now().Before(p.openUntil) || len(p.pending)>=maxPending{
+		p.event("authorize","closed_or_full",cid,"","")
+		if p.devinFilesOnly {
+			// Keep the status/error code stable for clients. Human-readable text
+			// is fixed: do not reflect request fields or disclose which guard fired.
+			writeJSON(w,429,map[string]string{
+				"error":"registration_closed",
+				"error_description":"This Devin MCP endpoint is not accepting new authorization. The Google/Gemini setup window does not control it.",
+			})
+		}else{
+			fail(w,429,"registration_closed")
+		}
+		return
+	}
 	ticket,err:=random("wait_");if err!=nil{fail(w,500,"server_error");return}
 	id,err:=random("req_");if err!=nil{fail(w,500,"server_error");return}
 	p.pending[hash(ticket)]=pending{ID:id,Client:cid,Redirect:q.Get("redirect_uri"),State:q.Get("state"),Challenge:q.Get("code_challenge"),Scope:requested,Expires:p.now().Add(5*time.Minute),Operations:len(p.tools)>0 && (!c.isDevinProbe() || c.DevinFiles)}
