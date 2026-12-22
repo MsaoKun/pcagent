@@ -1214,6 +1214,7 @@ function New-McpDialogControls {
 
 function New-DevinTargetPickerControls {
     param([object[]]$Targets = @(),[bool]$DiscoveryFailed)
+    $Targets = if ($DiscoveryFailed) { @() } else { @($Targets | Where-Object { $_ -and $_.Origin -and $_.Listen }) }
     $layout = New-McpScrollableForm -Title 'pcagent — Devin をつなぐ：接続先を選択' -Height 300
     $list = New-Object System.Windows.Forms.ListBox
     $list.Height = 96
