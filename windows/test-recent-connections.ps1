@@ -6,6 +6,37 @@ function Assert-True($Condition, [string]$Name) {
 }
 $root = Join-Path ([IO.Path]::GetTempPath()) ('pcagent-recent-' + [guid]::NewGuid().ToString('N'))
 function Get-PcagentConfig { return @{ DATA_DIR = $root } }
+& {
+    function Get-CimInstance {
+        param($ClassName,$Filter,$Property,[int]$OperationTimeoutSec,$ErrorAction)
+        Assert-True ($ClassName -ceq 'Win32_Process' -and $Filter -like '*pcagent-devin-files.exe*' -and $OperationTimeoutSec -eq 2) 'history-only Windows lookup uses bounded targeted CIM'
+        return @([pscustomobject]@{ProcessId=1},[pscustomobject]@{ProcessId=2})
+    }
+    function Get-PcagentConfig { throw 'ambiguous history must not resolve configuration or probe candidates' }
+    Assert-True (@(Get-PcagentDevinTargets -SingleCandidate).Count -eq 0) 'multiple raw candidates fail before contacting a listener'
+}
+$script:historyTargets = @()
+function Get-PcagentDevinTargets {
+    param([switch]$SingleCandidate)
+    if (-not $SingleCandidate) { throw 'history must not invoke unrestricted target discovery' }
+    $script:historyTargets
+}
+$script:fixtureClient = 'cli_' + ('C' * 43)
+$script:fixtureGrant = 'grant_' + ('G' * 43)
+function New-DevinAuditRow([string]$Time,[string]$Path,[string]$Result='ok',[string]$Grant=$script:fixtureGrant) {
+    $row = @{time=$Time; method='MCP'; path=$Path; result=$Result; client_id=$script:fixtureClient; grant_id=$Grant}
+    if ($Path -eq 'token') {
+        $row.method='OAUTH'; $row.event=$Path; $row.request_id='req_' + ('R' * 43)
+    } elseif ($Path -like 'mcp_*' -or $Path -in @('authorization_metadata','callback_redirect')) {
+        $row.event=$Path; $row.request_id=''
+    } else {
+        # These optional fields resemble server operation audit records. None
+        # besides the event time and a hardcoded label is shown in the GUI.
+        $row.host='internal-fixture.example.invalid'; $row.remote_addr='192.0.2.39:1234'; $row.client_ip='192.0.2.39'
+        $row.server_id='0123456789abcdef0123456789abcdef'
+    }
+    return ($row | ConvertTo-Json -Compress)
+}
 function New-AuditRow([string]$Time, [string]$IP, [string]$Result = '', [string]$Method = 'POST') {
     return (@{ time=$Time; client_ip=$IP; key_id='synthetic'; method=$Method; path='/v1/status'; result=$Result } | ConvertTo-Json -Compress)
 }
@@ -56,10 +87,72 @@ try {
     [IO.File]::WriteAllLines($path,[string[]]$mcpRows)
     $actual = @(Get-PcagentConnections -Now $now)
     Assert-True ($actual.Count -eq 2 -and $actual[0].EndsWith('  192.0.2.20') -and $actual[1].EndsWith('  2001:db8::42')) 'MCP and REST share recent list; rejected and protocol-only events excluded'
+    $dedicated = Join-Path $root 'dedicated'
+    [void](New-Item -ItemType Directory -Path $dedicated)
+    $separate = Join-Path $dedicated 'audit.jsonl'
+    $conflicting = Join-Path $root 'ambiguous'
+    [void](New-Item -ItemType Directory -Path $conflicting)
+    $validTarget = [pscustomobject]@{DataDir=$dedicated}
+    Assert-True ((@(Get-PcagentDevinHistory -Now $now) -join '') -match '確認できません') 'missing verified Devin target'
+    $script:historyTargets = @($validTarget)
+    Assert-True ((@(Get-PcagentDevinHistory -Now $now) -join '') -match 'ありません') 'verified target with missing audit'
+    $devinRows = @(
+        (New-DevinAuditRow '2026-12-06T11:58:00.999123456Z' 'token' 'code_exchanged'),
+        (New-DevinAuditRow '2026-12-06T11:59:17Z' 'mcp_initialize'),
+        (New-DevinAuditRow '2026-12-06T11:59:30Z' 'mcp_tools_list'),
+        (New-DevinAuditRow '2026-12-06T11:59:31Z' 'mcp_tools_list'),
+        (New-DevinAuditRow '2026-12-06T11:59:32Z' 'pc_ls' 'accepted'),
+        (New-DevinAuditRow '2026-12-06T11:59:33Z' 'pc_read'),
+        (New-DevinAuditRow '2026-12-06T11:59:43Z' 'pc_delete'),
+        (New-DevinAuditRow '2026-12-06T11:59:44Z' 'pc_write' 'error:bad_path'),
+        (New-DevinAuditRow '2026-12-06T11:59:45Z' 'pc_write' 'accepted'),
+        (New-DevinAuditRow '2026-12-06T11:59:46Z' 'mcp_tools_call' 'accepted'),
+        (New-DevinAuditRow '2026-12-06T11:59:47Z' 'authorization_metadata'),
+        (New-DevinAuditRow '2026-12-06T11:59:48Z' 'callback_redirect' 'approve'),
+        (New-DevinAuditRow '2026-12-06T11:59:49Z' 'mcp_tools_call' 'rejected'),
+        (New-DevinAuditRow '2026-12-06T11:59:50Z' 'token' 'pkce_rejected'),
+        (New-DevinAuditRow '2026-12-06T11:59:51Z' 'mcp_tools_list' 'ok' 'bogus grant'),
+        (New-DevinAuditRow '2026-12-06T11:54:59Z' 'pc_write' 'ok' ('grant_' + ('Z' * 43))),
+        (New-DevinAuditRow '2026-12-06T12:00:01Z' 'pc_write' 'ok' ('grant_' + ('Z' * 43))),
+        (New-DevinAuditRow 'not-a-timestamp' 'pc_write')
+    )
+    # A valid JSON line without its final newline could be a partial concurrent
+    # append. A record shaped like a file result in the primary log is not Devin.
+    $unfinished = New-DevinAuditRow '2026-12-06T11:59:59Z' 'pc_write'
+    $lf = [string][char]10
+    $fixture = '{broken' + $lf + ('X' * 262144) + $lf + ($devinRows -join $lf) + $lf + $unfinished
+    [IO.File]::WriteAllText($separate,$fixture)
+    [IO.File]::AppendAllText($path,[Environment]::NewLine+$unfinished+[Environment]::NewLine)
+    $devinHash = (Get-FileHash -LiteralPath $separate -Algorithm SHA256).Hash
+    $actual = @(Get-PcagentDevinHistory -Now $now)
+    Assert-True ($actual.Count -eq 3) 'dedicated history shows independent OAuth, MCP and file successes'
+    Assert-True ($actual[0].EndsWith('  ファイル読込成功') -and $actual[1].EndsWith('  MCP ツール一覧') -and $actual[2].EndsWith('  OAuth 認証成立')) 'newest by class; transport/admission is not completed file I/O'
+    Assert-True ($actual[1].StartsWith($now.AddSeconds(-29).ToLocalTime().ToString('HH:mm:ss'))) 'repeated MCP requests dedupe by newest timestamp'
+    Assert-True (($actual -join '') -notmatch 'cli_|grant_|req_|192\.0\.2|invalid|bad_path') 'history never renders identity, address or arbitrary audit fields'
+    Assert-True ((Get-FileHash -LiteralPath $separate -Algorithm SHA256).Hash -eq $devinHash) 'dedicated audit unchanged'
+    Assert-True (((Get-PcagentDevinHistory -Now ($now.AddMinutes(6))) -join '') -match 'ありません') 'dedicated rows expire'
+    # A genuine recent event exists ahead of the bounded suffix. Do not
+    # claim the complete five-minute period was empty when it was not read.
+    $unobserved = (New-DevinAuditRow '2026-12-06T11:59:55Z' 'pc_write') + $lf + ('X' * 262144) + $lf
+    [IO.File]::WriteAllText($separate,$unobserved)
+    $partial = (Get-PcagentDevinHistory -Now $now) -join ''
+    Assert-True ($partial -match 'ログの一部' -and $partial -notmatch '直近5分の記録はありません|ファイル書込成功') 'empty bounded suffix is not an empty time window'
+    $script:historyTargets = @($validTarget,[pscustomobject]@{DataDir=$conflicting})
+    Assert-True ((@(Get-PcagentDevinHistory -Now $now) -join '') -match '確認できません') 'ambiguous targets fail closed'
+    $script:historyTargets = @([pscustomobject]@{DataDir=$root})
+    Assert-True ((@(Get-PcagentDevinHistory -Now $now) -join '') -match '確認できません') 'primary audit does not impersonate Devin'
+    $script:historyTargets = @($validTarget)
+    $more = @(foreach ($letter in @('a','A','b','B','c','C')) { New-DevinAuditRow '2026-12-06T11:55:00Z' 'pc_write' 'ok' ('grant_' + ($letter * 43)) })
+    [IO.File]::WriteAllLines($separate,[string[]]$more)
+    Assert-True (@(Get-PcagentDevinHistory -Now $now).Count -eq 5) 'cutoff inclusive; max five distinct case-sensitive grants'
+    # Synthetic previous-now vs real-now adjustment for snapshot proof.
+    [IO.File]::WriteAllLines($separate,[string[]]@(New-DevinAuditRow ([DateTimeOffset]::UtcNow.AddSeconds(-1).ToString('o')) 'mcp_tools_call'))
     function Get-PcagentRuntimeState { return [pscustomobject]@{ Stopped = $true } }
     function Get-TailscaleFunnelState { return 'off' }
     function Get-FunnelUrl { return '' }
-    Assert-True ((Get-PcagentSnapshot).Connections[0] -match '停止中') 'stopped snapshot clears list'
+    $stopped = Get-PcagentSnapshot
+    Assert-True ($stopped.Connections[0] -match '停止中') 'stopped standard server still clears only its own list'
+    Assert-True ($stopped.DevinConnections[0] -match 'MCP 接続確認') 'dedicated status remains independent of the stopped standard server'
     # Check the actual script's UI configuration without opening WinForms.
     $gui = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'pcagent-gui.ps1'))
     Assert-True ($gui -match '(?m)^\$txtConnections\.WordWrap = \$true\s*$') 'word wrap enabled'
@@ -118,6 +211,20 @@ try {
                     Assert-True ($script:menuProvider -ceq 'Devin') 'direct Devin button opens the distinct target picker'
                     [void]$buttonClick.Invoke($btnGeminiMcp,@([EventArgs]::Empty))
                     Assert-True ($script:menuProvider -ceq 'Gemini') 'direct Gemini button stays on existing dialog'
+                    $history = [pscustomobject]@{ DevinConnections=@('12:00:01  MCP 接続確認','12:00:00  OAuth 認証成立'); Connections=@('停止中') }
+                    Update-ConnectionHistoryView $history
+                    Assert-True ($txtConnections.Lines[0] -ceq 'Devin' -and $txtConnections.Lines[3] -ceq '' -and
+                        $txtConnections.Lines[4] -ceq 'Gemini / 標準接続' -and $txtConnections.Lines[5] -ceq '停止中') 'separate provider headings and records'
+                    $form.ScrollControlIntoView($txtConnections)
+                    [void]$txtConnections.Focus()
+                    [System.Windows.Forms.Application]::DoEvents()
+                    $visible = $form.RectangleToScreen($form.ClientRectangle)
+                    $rect = $txtConnections.RectangleToScreen($txtConnections.ClientRectangle)
+                    Assert-True ($visible.Contains($rect) -and $txtConnections.CanSelect -and $txtConnections.ReadOnly) "history reachable and in bounds at $percent%"
+                    $txtConnections.SelectionStart = 12
+                    $txtConnections.SelectionLength = 3
+                    Update-ConnectionHistoryView $history
+                    Assert-True ($txtConnections.SelectionStart -eq 12 -and $txtConnections.SelectionLength -eq 3) 'unchanged poll preserves history scroll/selection'
                 } finally { $form.Font = $font; $scaled.Dispose() }
             }
         } finally { $form.ClientSize = $size; $form.Hide() }

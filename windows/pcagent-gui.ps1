@@ -155,15 +155,16 @@ $form.Controls.Add($lblCopyLink)
 $script:rowY += 36
 
 # ================================================================ 最近の接続
-Add-SectionLabel '最近の接続（最大5件）'
+Add-SectionLabel '最近の接続履歴（各最大5件）'
 $lblConnHint = New-Object System.Windows.Forms.Label
-$lblConnHint.Text = '直近5分の認証済みIP・最終時刻（接続中の保証なし）'
+$lblConnHint.Text = '直近5分の記録（現在の接続状態ではありません）'
 $lblConnHint.AutoSize = $true
-$lblConnHint.MaximumSize = New-Object System.Drawing.Size(500, 0)
+$lblConnHint.MaximumSize = New-Object System.Drawing.Size(290, 0)
+$lblConnHint.Font = New-Object System.Drawing.Font('Yu Gothic UI', 9)
 $lblConnHint.ForeColor = [System.Drawing.Color]::DimGray
 $lblConnHint.Location = New-Object System.Drawing.Point(24, $script:rowY)
 $form.Controls.Add($lblConnHint)
-$script:rowY += 20
+$script:rowY += 33
 
 $txtConnections = New-Object System.Windows.Forms.TextBox
 $txtConnections.Multiline = $true
@@ -171,11 +172,20 @@ $txtConnections.ReadOnly = $true
 $txtConnections.ScrollBars = 'Vertical'
 $txtConnections.WordWrap = $true
 $txtConnections.BackColor = [System.Drawing.Color]::White
-$txtConnections.Font = New-Object System.Drawing.Font('Consolas', 9)
+$txtConnections.Font = New-Object System.Drawing.Font('Yu Gothic UI', 9)
+$txtConnections.AccessibleName = '最近の接続履歴：Devin と Gemini / 標準接続'
 $txtConnections.Location = New-Object System.Drawing.Point(24, $script:rowY)
-$txtConnections.Size = New-Object System.Drawing.Size(492, 80)
+$txtConnections.Size = New-Object System.Drawing.Size(492, 108)
 $form.Controls.Add($txtConnections)
-$script:rowY += 88
+function Resize-ConnectionHistory {
+    # Other legacy sections retain their fixed layout. The history needs no
+    # horizontal scrolling at the same narrow width as the shortcuts above.
+    $width = [Math]::Max(170, [Math]::Min(492, $form.ClientSize.Width - 48))
+    $txtConnections.Width = $width
+    $lblConnHint.MaximumSize = New-Object System.Drawing.Size($width,0)
+}
+$form.Add_ClientSizeChanged({ Resize-ConnectionHistory })
+$script:rowY += 116
 
 # ================================================================ サーバー
 Add-SectionLabel 'サーバー'
@@ -603,6 +613,18 @@ function Request-ServerAction {
     }
 }
 
+function Update-ConnectionHistoryView {
+    param($Snapshot)
+    $devin = @($Snapshot.DevinConnections | Where-Object { $_ })
+    $google = @($Snapshot.Connections | Where-Object { $_ })
+    if (-not $devin) { $devin = @('状態取得失敗（履歴不明）') }
+    if (-not $google) { $google = @('状態取得失敗（履歴不明）') }
+    $lines = @('Devin') + $devin + @('', 'Gemini / 標準接続') + $google
+    $text = $lines -join [Environment]::NewLine
+    # Do not reset scrolling or text selection on an unchanged status poll.
+    if ($txtConnections.Text -cne $text) { $txtConnections.Text = $text }
+}
+
 function Update-StatusView {
     param($Snapshot, [string]$Action = 'status')
     $script:LastSnapshot = $Snapshot
@@ -616,7 +638,7 @@ function Update-StatusView {
     if ($null -eq $Snapshot) {
         $lblServer.Text = '不明（状態取得失敗）'
         $lblFunnel.Text = '不明'
-        $txtConnections.Text = '状態取得失敗（最近の接続は不明）'
+        Update-ConnectionHistoryView $null
         $btnStop.Enabled = $true
         if ($btnStart.Focused) { [void]$btnStop.Focus() }
         $btnStart.Enabled = $false
@@ -649,9 +671,7 @@ function Update-StatusView {
     }
     $btnStart.Enabled = $startEnabled
     $btnStop.Enabled = $stopEnabled
-    $txtConnections.Lines = [string[]]@($Snapshot.Connections)
-    $txtConnections.SelectionStart = 0
-    $txtConnections.ScrollToCaret()
+    Update-ConnectionHistoryView $Snapshot
 }
 
 function Refresh-Status {

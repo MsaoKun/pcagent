@@ -684,7 +684,14 @@ function Confirm-PcagentDevinTarget {
 }
 
 function Get-PcagentDevinTargets {
-    $processes = @(Get-CimInstance Win32_Process -Filter "Name = 'pcagent-devin-files.exe'" -Property Name,ProcessId,ExecutablePath,CommandLine,CreationDate -ErrorAction Stop)
+    param([switch]$SingleCandidate)
+    $options = @{}
+    # History shares the normal start/stop/status worker; bound its WMI wait.
+    if ($SingleCandidate) { $options['OperationTimeoutSec'] = 2 }
+    $processes = @(Get-CimInstance Win32_Process -Filter "Name = 'pcagent-devin-files.exe'" -Property Name,ProcessId,ExecutablePath,CommandLine,CreationDate @options -ErrorAction Stop)
+    # The compact history must never guess, or probe a series of ambiguous
+    # candidates on every refresh. The management picker keeps its full list.
+    if ($SingleCandidate -and $processes.Count -ne 1) { return }
     if ($processes.Count -gt 16) { throw 'Devin の稼働候補が多すぎます。' }
     $cfg = Get-PcagentConfig
     foreach ($process in $processes) {
@@ -744,6 +751,7 @@ function Get-PcagentSnapshot {
     return [pscustomobject]@{
         Runtime = $state; Funnel = (Get-TailscaleFunnelState)
         Url = $url; Connections = @($connections)
+        DevinConnections = @(Get-PcagentDevinHistory -Config $cfg)
         ServerId = (Get-PcagentServerId -Config $cfg)
         Mcp = (Get-PcagentMcpView -Config $cfg -Runtime $state -Origin $origin)
     }
@@ -1034,6 +1042,107 @@ function Get-PcagentConnections {
     $sorted = @($stats.Values | Sort-Object -Property @{Expression={$_.Last};Descending=$true}, @{Expression={$_.IP};Descending=$false} | Select-Object -First 5)
     foreach ($rec in $sorted) {
         '{0}  {1}' -f $rec.Last.ToLocalTime().ToString('HH:mm:ss'), $rec.IP
+    }
+}
+
+# This is a recent activity view, not a list of current sessions or grants.
+# Events come from the verified dedicated listener's own log, never the
+# standard listener, an arbitrary config entry, or the OAuth database.
+function Get-PcagentDevinHistory {
+    param([hashtable]$Config = (Get-PcagentConfig), [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
+    try {
+        try { $targets = @(Get-PcagentDevinTargets -SingleCandidate) }
+        catch { return '専用接続先を確認できません' }
+        if ($targets.Count -ne 1 -or -not $targets[0].DataDir -or -not $Config['DATA_DIR'] -or
+            (Test-PcagentSameFolder $targets[0].DataDir $Config['DATA_DIR'])) {
+            return '専用接続先を確認できません'
+        }
+        $dir = [IO.DirectoryInfo]::new($targets[0].DataDir)
+        # Do not follow a junction or symlink to a different log/store.
+        for ($ancestor = $dir; $null -ne $ancestor; $ancestor = $ancestor.Parent) {
+            if (-not $ancestor.Exists -or ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                return '専用監査ログを読めませんでした'
+            }
+        }
+        $path = Join-Path $dir.FullName 'audit.jsonl'
+        try { $file = Get-Item -LiteralPath $path -Force -ErrorAction Stop }
+        catch [Management.Automation.ItemNotFoundException] { return '直近5分の記録はありません' }
+        if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            return '専用監査ログを読めませんでした'
+        }
+
+        # Read a bounded suffix; never scan a long-lived file from the start
+        # on the five-second status worker and don't parse partial writes.
+        $sharing = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+        $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $sharing)
+        try {
+            $length = $stream.Length
+            $want = [int][Math]::Min($length, 262144L)
+            $offset = $length - $want
+            [void]$stream.Seek($offset,[IO.SeekOrigin]::Begin)
+            $bytes = New-Object byte[] $want
+            $read = 0
+            while ($read -lt $want) {
+                $n = $stream.Read($bytes,$read,$want - $read)
+                if ($n -eq 0) { break }
+                $read += $n
+            }
+        } finally { $stream.Dispose() }
+        $text = [Text.Encoding]::UTF8.GetString($bytes,0,$read)
+        $lines = $text -split "\n"
+        $cutoff = $Now.AddMinutes(-5)
+        $stats = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        $labels = @{ pc_ls='ファイル一覧成功'; pc_read='ファイル読込成功'; pc_write='ファイル書込成功' }
+        for ($i = [int]($offset -gt 0); $i -lt $lines.Count - 1; $i++) {
+            $line = $lines[$i]
+            if ($line.Length -eq 0 -or $line.Length -gt 4096) { continue }
+            try { $row = ConvertFrom-Json -InputObject $line -ErrorAction Stop } catch { continue }
+            if ($row -isnot [pscustomobject] -or $row -is [array] -or
+                $row.method -isnot [string] -or $row.path -isnot [string] -or $row.result -isnot [string] -or
+                $row.client_id -isnot [string] -or $row.client_id -cnotmatch '\Acli_[A-Za-z0-9_-]{43}\z' -or
+                $row.grant_id -isnot [string] -or $row.grant_id -cnotmatch '\Agrant_[A-Za-z0-9_-]{43}\z' -or
+                $row.time -isnot [string] -or $row.time -cnotmatch '\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)\z') { continue }
+            # Go's RFC3339Nano may exceed the 7 fractional digits native
+            # to Windows .NET ticks. Keep the same instant to tick precision.
+            $stampText = $row.time -creplace '(\.\d{7})\d+(?=Z|[+-]\d\d:\d\d\z)','$1'
+            $when = [DateTimeOffset]::MinValue
+            if (-not [DateTimeOffset]::TryParse($stampText, [Globalization.CultureInfo]::InvariantCulture,
+                    [Globalization.DateTimeStyles]::None, [ref]$when) -or $when -lt $cutoff -or $when -gt $Now) { continue }
+
+            # The OAuth transport rows include "event" and path=event;
+            # operation-handler rows omit it, and "ok" (not "accepted")
+            # means the file handler returned success.
+            $kind = ''; $detail = ''
+            $transport = $row.event -is [string] -and $row.event -ceq $row.path
+            if ($transport -and $row.method -ceq 'OAUTH' -and $row.path -ceq 'token' -and $row.result -ceq 'code_exchanged' -and
+                $row.request_id -is [string] -and $row.request_id -cmatch '\Areq_[A-Za-z0-9_-]{43}\z') {
+                $kind = 'auth'; $detail = 'OAuth 認証成立'
+            } elseif ($row.method -ceq 'MCP' -and $row.result -ceq 'ok') {
+                if ($transport -and $row.path -cin @('mcp_initialize','mcp_initialized','mcp_tools_list','mcp_tools_call')) {
+                    $kind = 'mcp'
+                    $detail = switch -CaseSensitive ($row.path) {
+                        'mcp_tools_list' { 'MCP ツール一覧' }
+                        'mcp_tools_call' { 'MCP 接続確認' }
+                        default { 'MCP 初期化' }
+                    }
+                } elseif (-not $row.PSObject.Properties['event'] -and $row.path -cin @('pc_ls','pc_read','pc_write')) {
+                    $kind = 'file'; $detail = $labels[$row.path]
+                }
+            }
+            if (-not $kind) { continue }
+            $key = "$($row.grant_id):$kind"
+            if (-not $stats.ContainsKey($key) -or $when -ge $stats[$key].Last) {
+                $stats[$key] = [pscustomobject]@{ Last = $when; Order = $i; Label = $detail }
+            }
+        }
+        if ($stats.Count -eq 0) {
+            if ($offset -gt 0 -or $read -lt $want) { return '読み取った範囲に記録はありません（ログの一部）' }
+            return '直近5分の記録はありません'
+        }
+        $recent = $stats.Values | Sort-Object -Property @{Expression={$_.Last};Descending=$true}, @{Expression={$_.Order};Descending=$true} | Select-Object -First 5
+        foreach ($item in $recent) { '{0}  {1}' -f $item.Last.ToLocalTime().ToString('HH:mm:ss'), $item.Label }
+    } catch {
+        return '専用監査ログを読めませんでした'
     }
 }
 
