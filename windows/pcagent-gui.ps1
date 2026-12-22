@@ -766,11 +766,14 @@ function Get-DevinNextAction {
     if ($Dialog.DevinStatus.enrollment -eq 'full') {
         return '受付枠が上限です。4 の一覧で保留中のリクエストを確認してください。'
     }
+    if (@($rows | Where-Object {$_.grant_id -and $_.revoked -ceq 'false'}).Count) {
+        if ($Dialog.DevinStatus.enrollment -eq 'accepting') {
+            return 'このPCに承認済みの連携があります。Devin側の接続状態を確認してください。再接続を始めた場合だけ、Devinの「Connect」へ進みます。'
+        }
+        return 'このPCに承認済みの連携があります。Devin側の接続状態を確認してください。再接続する場合は 2 から。'
+    }
     if ($Dialog.DevinStatus.enrollment -eq 'accepting') {
         return '次は 3。受付中です。Devinの設定画面へ戻り「Connect」を押してください。'
-    }
-    if (@($rows | Where-Object {$_.grant_id -and $_.revoked -ceq 'false'}).Count) {
-        return 'このPCに承認済みの連携があります。Devin側の接続状態を確認してください。再接続する場合は 2 から。'
     }
     return '次は 2。Devin側に設定を保存し、その後 3 の「受付を開始」を押してください。'
 }

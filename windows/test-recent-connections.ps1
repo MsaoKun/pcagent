@@ -372,6 +372,8 @@ try {
         $grantId = 'grant_' + ('g' * 43)
         $script:DevRows = @([pscustomobject]@{ grant_id=$grantId; revoked='false' })
         Refresh-McpDialog
+        Assert-True ($de.Runtime.Text -match '受付中' -and $de.NextAction.Text -match 'このPCに承認済み' -and
+            $de.NextAction.Text -match 'Devin側の接続状態を確認' -and $de.NextAction.Text -notmatch '^次は 3') 'issued grant remains locally authorized even with enrollment still open'
         $de.List.Items[0].Selected = $true
         Update-McpDialogButtons
         [void]$handler.Invoke($de.Revoke,@([EventArgs]::Empty))
