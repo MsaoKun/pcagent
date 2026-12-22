@@ -76,6 +76,39 @@ function Add-InfoRow {
 }
 function Add-Spacer { param([int]$Height = 8) $script:rowY += $Height }
 
+# Direct, keyboard-focusable entry points. Keep the row ahead of the
+# connection details so it is visible even when the main screen is small.
+$mcpEntry = New-Object System.Windows.Forms.FlowLayoutPanel
+$mcpEntry.Location = New-Object System.Drawing.Point(12,$script:rowY)
+$mcpEntry.AutoSize = $true
+$mcpEntry.AutoSizeMode = 'GrowAndShrink'
+$mcpEntry.WrapContents = $false
+$mcpEntry.TabIndex = 0
+$btnDevinMcp = New-Object System.Windows.Forms.Button
+$btnDevinMcp.Text = 'Devin をつなぐ'
+$btnDevinMcp.AccessibleName = 'Devin の登録・再接続'
+$btnDevinMcp.AutoSize = $true
+$btnDevinMcp.MinimumSize = New-Object System.Drawing.Size(80,27)
+$btnDevinMcp.TabIndex = 0
+$btnDevinMcp.Add_Click({
+    if (Test-ServerActionBusy) { Set-Status 'サーバー操作中です'; return }
+    Show-DevinMcpTargetPicker
+})
+$mcpEntry.Controls.Add($btnDevinMcp)
+$btnGeminiMcp = New-Object System.Windows.Forms.Button
+$btnGeminiMcp.Text = 'Gemini MCP 管理'
+$btnGeminiMcp.AccessibleName = 'Google/Gemini の MCP 管理'
+$btnGeminiMcp.AutoSize = $true
+$btnGeminiMcp.MinimumSize = New-Object System.Drawing.Size(80,27)
+$btnGeminiMcp.TabIndex = 1
+$btnGeminiMcp.Add_Click({
+    if (Test-ServerActionBusy) { Set-Status 'サーバー操作中です'; return }
+    Show-McpDialog
+})
+$mcpEntry.Controls.Add($btnGeminiMcp)
+$form.Controls.Add($mcpEntry)
+$script:rowY += 40
+
 # ================================================================ 接続情報
 Add-SectionLabel '接続情報'
 $lblUrl = $null;      Add-InfoRow 'URL:'          ([ref]$lblUrl)
@@ -170,20 +203,6 @@ $lblMcp.Size = New-Object System.Drawing.Size(126, 28)
 $lblMcp.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
 $form.Controls.Add($lblMcp)
 
-$btnMcp = New-Object System.Windows.Forms.Button
-$btnMcp.Text = 'MCP 管理…'
-$btnMcp.Location = New-Object System.Drawing.Point(374, $script:rowY)
-$btnMcp.Size = New-Object System.Drawing.Size(130, 28)
-$mcpMenu = New-Object System.Windows.Forms.ContextMenuStrip
-$mcpGemini = $mcpMenu.Items.Add('Google/Gemini MCP 管理')
-$mcpDevin = $mcpMenu.Items.Add('Devin MCP 管理')
-$mcpGemini.Add_Click({ Show-McpDialog })
-$mcpDevin.Add_Click({ Show-DevinMcpTargetPicker })
-$btnMcp.Add_Click({
-    if (Test-ServerActionBusy) { Set-Status 'サーバー操作中です'; return }
-    $mcpMenu.Show($btnMcp, (New-Object System.Drawing.Point(0,$btnMcp.Height)))
-})
-$form.Controls.Add($btnMcp)
 $script:rowY += 36
 
 # ================================================================ 鍵
@@ -396,7 +415,10 @@ $lblStatus.Location = New-Object System.Drawing.Point(12, $script:rowY)
 $lblStatus.Size = New-Object System.Drawing.Size(516, (2 * $lblStatus.Font.Height + 2))
 $form.Controls.Add($lblStatus)
 # Fixed top-left coordinates allow AutoScroll to expose all rows on shrink.
-$form.ClientSize = New-Object System.Drawing.Size(540, ($lblStatus.Bottom + 10))
+$mainWorking = [System.Windows.Forms.Screen]::FromControl($form).WorkingArea
+$mainHeight = [Math]::Min(($lblStatus.Bottom + 10),[Math]::Min(715,[Math]::Max(240,$mainWorking.Height - 65)))
+$mainWidth = [Math]::Min(540,[Math]::Max(300,$mainWorking.Width - 40))
+$form.ClientSize = New-Object System.Drawing.Size($mainWidth,$mainHeight)
 $form.AutoScrollMargin = New-Object System.Drawing.Size(0, 10)
 $statusTip = New-Object System.Windows.Forms.ToolTip
 
@@ -728,6 +750,34 @@ function Get-McpSelectedRow {
     return $null
 }
 
+function Get-DevinNextAction {
+    param($Dialog)
+    if (-not $Dialog.ListValid -or -not $Dialog.DevinStatus) {
+        return '接続先を確認できません。この画面を閉じ、メインの「Devin をつなぐ」から選び直してください。'
+    }
+    if (-not $Dialog.DevinStatus.client_id) { return '次は 1。「Client ID を作成」を押してください。' }
+    $rows = @($Dialog.List.Items | ForEach-Object {$_.Tag})
+    if (@($rows | Where-Object {$_.request_id -and -not $_.decision}).Count) {
+        return '次は 4。ブラウザと同じ Request ID の行を選び、接続先と権限を確認して承認してください。'
+    }
+    if (@($rows | Where-Object {$_.request_id -and $_.decision -eq 'approve'}).Count) {
+        return 'このPCでは承認済みです。元のブラウザへ戻り、Devinで接続が完了したか確認してください。'
+    }
+    if ($Dialog.DevinStatus.enrollment -eq 'full') {
+        return '受付枠が上限です。4 の一覧で保留中のリクエストを確認してください。'
+    }
+    if (@($rows | Where-Object {$_.grant_id -and $_.revoked -ceq 'false'}).Count) {
+        if ($Dialog.DevinStatus.enrollment -eq 'accepting') {
+            return 'このPCに承認済みの連携があります。Devin側の接続状態を確認してください。再接続を始めた場合だけ、Devinの「Connect」へ進みます。'
+        }
+        return 'このPCに承認済みの連携があります。Devin側の接続状態を確認してください。再接続する場合は 2 から。'
+    }
+    if ($Dialog.DevinStatus.enrollment -eq 'accepting') {
+        return '次は 3。受付中です。Devinの設定画面へ戻り「Connect」を押してください。'
+    }
+    return '次は 2。Devin側に設定を保存し、その後 3 の「受付を開始」を押してください。'
+}
+
 function Update-McpDialogButtons {
     $d = $script:McpDialog
     if (-not $d) { return }
@@ -741,6 +791,7 @@ function Update-McpDialogButtons {
         $d.CopyUrl.Enabled = $idle -and $ready
         $d.CopyClient.Enabled = $idle -and $ready -and [bool]$d.DevinStatus.client_id
         $d.Open.Enabled = $d.CopyClient.Enabled
+        $d.NextAction.Text = Get-DevinNextAction -Dialog $d
     } else {
         $d.EnabledBox.Enabled = $idle -and $stopped
         $d.Apply.Enabled = $d.EnabledBox.Enabled -and ($d.EnabledBox.Checked -ne $d.Configured)
@@ -1048,7 +1099,7 @@ function New-McpDialogControls {
     $provider = if ($DevinTarget) { 'Devin 専用' } else { 'Google/Gemini' }
     $layout = New-McpScrollableForm -Title "pcagent — $provider MCP 管理"
     $d = [pscustomobject]@{ Form=$layout.Form; Layout=$layout; Origin=$Origin; DataDir=$DataDir; Configured=$Configured; Busy=$false; ListValid=$false;
-        DevinTarget=$DevinTarget; DevinStatus=$null; EnabledBox=$null; Apply=$null; Runtime=$null; Url=$null; ScopeNote=$null; List=$null; Detail=$null; Status=$null;
+        DevinTarget=$DevinTarget; DevinStatus=$null; EnabledBox=$null; Apply=$null; Runtime=$null; NextAction=$null; Url=$null; ScopeNote=$null; List=$null; Detail=$null; Status=$null;
         Provision=$null; ClientId=$null; CopyUrl=$null; CopyClient=$null; Open=$null; CloseEnrollment=$null; Approve=$null; Deny=$null; Revoke=$null; Refresh=$null; Close=$null }
     if (-not $DevinTarget) {
         $d.EnabledBox = New-Object System.Windows.Forms.CheckBox
@@ -1058,46 +1109,71 @@ function New-McpDialogControls {
         Add-McpFormRow $layout $d.EnabledBox
         $d.EnabledBox.Add_CheckedChanged({ Update-McpDialogButtons })
     }
+    if ($DevinTarget) {
+        $d.NextAction = New-McpFormLabel '接続先を確認しています。'
+        $d.NextAction.AccessibleName = '現在の状態と次にすること'
+        Add-McpFormRow $layout $d.NextAction
+    }
     $d.Runtime = New-McpFormLabel '稼働状態: 確認中'
     Add-McpFormRow $layout $d.Runtime
+    if ($DevinTarget) {
+        Add-McpFormRow $layout (New-McpFormLabel '1  このPCの接続情報をコピー')
+        Add-McpFormRow $layout (New-McpFormLabel 'Server URL（Devinの HTTP 設定に入力）')
+    }
     $d.Url = New-Object System.Windows.Forms.TextBox
     $d.Url.ReadOnly = $true
     $d.Url.Text = if ($Origin) { "$Origin/mcp" } else { 'Gemini 用の公開 URL 未確認' }
     $d.Url.AccessibleName = "$provider 用の公開 URL"
     Add-McpFormRow $layout $d.Url
-    $note = if ($DevinTarget) {
-        'Devin の Customize → MCPs → Personal で New MCP を追加し、HTTP・OAuth を選びます。Server URL と OAuth credentials の Client ID は下のボタンからコピーできます。Client Secret は空欄、Access は Personal。保存後、ここで受付を開始し、Devin の Connect を押してください。'
-    } else { '対象は Google/Gemini（HTTPS 443）です。Devin は別の接続先で、この画面では受付・承認できません。' }
-    $d.ScopeNote = New-McpFormLabel $note
-    Add-McpFormRow $layout $d.ScopeNote
-
     $prepare = New-McpButtonRow
     if ($DevinTarget) {
-        $d.Provision = Add-McpFormButton $prepare 'クライアント ID 作成'
-        $d.Provision.Add_Click({ Invoke-McpDialogAction 'provision-devin-files' })
+        $urlButtons = New-McpButtonRow
+        $d.CopyUrl = Add-McpFormButton $urlButtons 'Server URL をコピー'
+        $d.CopyUrl.Add_Click({ Invoke-McpDialogAction 'copy-url' })
+        Add-McpFormRow $layout $urlButtons
+
         $d.ClientId = New-Object System.Windows.Forms.TextBox
         $d.ClientId.ReadOnly = $true
         $d.ClientId.AccessibleName = 'Devin 用の公開 OAuth Client ID'
-        Add-McpFormRow $layout (New-McpFormLabel 'OAuth credentials に入力する公開 Client ID（Client Secret 不要）')
+        Add-McpFormRow $layout (New-McpFormLabel 'Client ID（OAuth credentials に入力）')
         Add-McpFormRow $layout $d.ClientId
-        $d.CopyUrl = Add-McpFormButton $prepare 'Server URL をコピー'
-        $d.CopyUrl.Add_Click({ Invoke-McpDialogAction 'copy-url' })
+        $d.Provision = Add-McpFormButton $prepare 'Client ID を作成'
+        $d.Provision.Add_Click({ Invoke-McpDialogAction 'provision-devin-files' })
         $d.CopyClient = Add-McpFormButton $prepare 'Client ID をコピー'
         $d.CopyClient.Add_Click({ Invoke-McpDialogAction 'copy-client' })
+        Add-McpFormRow $layout $prepare
+
+        Add-McpFormRow $layout (New-McpFormLabel '2  DevinのWeb画面で設定を保存')
+        $d.ScopeNote = New-McpFormLabel (@(
+            'Customize → MCPs → Personal を開きます。'
+            'すでに pcagent の個人用項目がある場合は編集し、古い Server URL と Client ID を入れ替えます。なければ + → New MCP。'
+            '以前の接続試験がプラグインの場合、その項目は個人用フォームとは別です。まだ個人用項目がない場合だけ新規追加します。'
+            'Transport: HTTP / Authentication: OAuth / Access: Personal'
+            'Server URL と OAuth credentials の Client ID に 1 の値を入力。Client Secret は空欄。保存したらこの画面に戻ります。'
+        ) -join [Environment]::NewLine)
+        Add-McpFormRow $layout $d.ScopeNote
+        Add-McpFormRow $layout (New-McpFormLabel '3  このPCで受付を開始して、Devinで Connect')
+        Add-McpFormRow $layout (New-McpFormLabel '受付は5分間です。「受付中」を確認してから Devin 側の Connect を押してください。')
     } else {
+        $d.ScopeNote = New-McpFormLabel '対象は Google/Gemini（HTTPS 443）です。Devin は別の接続先で、この画面では受付・承認できません。'
+        Add-McpFormRow $layout $d.ScopeNote
         $d.Apply = Add-McpFormButton $prepare '設定保存'
         $d.Apply.Add_Click({ Invoke-McpDialogAction 'apply' })
+        Add-McpFormRow $layout $prepare
     }
-    Add-McpFormRow $layout $prepare
 
     $entry = New-McpButtonRow
-    $d.Open = Add-McpFormButton $entry $(if ($DevinTarget) { 'Devin 新規連携を受付' } else { 'Gemini 新規連携を受付' })
+    $d.Open = Add-McpFormButton $entry $(if ($DevinTarget) { '受付を開始（5分）' } else { 'Gemini 新規連携を受付' })
     $d.Open.Add_Click({ Invoke-McpDialogAction 'open' })
     $d.CloseEnrollment = Add-McpFormButton $entry '受付停止'
     $d.CloseEnrollment.Add_Click({ Invoke-McpDialogAction 'close' })
     $d.Refresh = Add-McpFormButton $entry '一覧更新'
     $d.Refresh.Add_Click({ Refresh-McpDialog })
     Add-McpFormRow $layout $entry
+    if ($DevinTarget) {
+        Add-McpFormRow $layout (New-McpFormLabel '4  依頼を選び、このPCで確認・承認')
+        Add-McpFormRow $layout (New-McpFormLabel '元のブラウザと Request ID が一致する行を選択し、接続先・Callback・権限を確認。承認後は Devin に戻って接続を確認します。')
+    }
 
     $d.List = New-Object System.Windows.Forms.ListView
     $d.List.Height = 120
@@ -1130,7 +1206,7 @@ function New-McpDialogControls {
     $layout.Form.CancelButton = $d.Close
     Add-McpFormRow $layout $decision
 
-    $d.Status = New-McpFormLabel "$provider の受付は開始後5分間有効です。"
+    $d.Status = New-McpFormLabel $(if ($DevinTarget) { '' } else { "$provider の受付は開始後5分間有効です。" })
     Add-McpFormRow $layout $d.Status
     foreach ($button in @($d.Provision,$d.CopyUrl,$d.CopyClient,$d.Apply,$d.Open,$d.CloseEnrollment,$d.Approve,$d.Deny,$d.Revoke)) {
         if ($button) { $button.Enabled = $false }
@@ -1139,38 +1215,53 @@ function New-McpDialogControls {
     return $d
 }
 
+function New-DevinTargetPickerControls {
+    param([object[]]$Targets = @(),[bool]$DiscoveryFailed)
+    $Targets = if ($DiscoveryFailed) { @() } else { @($Targets | Where-Object { $_ -and $_.Origin -and $_.Listen }) }
+    $layout = New-McpScrollableForm -Title 'pcagent — Devin をつなぐ：接続先を選択' -Height 300
+    $list = New-Object System.Windows.Forms.ListBox
+    $list.Height = 96
+    $list.HorizontalScrollbar = $true
+    $list.AccessibleName = '検証済みの Devin 専用接続先'
+    $list.DisplayMember = 'Caption'
+    foreach ($target in $Targets) {
+        [void]$list.Items.Add([pscustomobject]@{ Caption="$($target.Origin)  [$($target.Listen)]"; Target=$target })
+    }
+    $hint = if ($DiscoveryFailed) {
+        'このPCの接続先を確認できませんでした。専用リスナーの起動状態を確認し、画面を開き直してください。'
+    } elseif ($Targets.Count -eq 0) {
+        '使える Devin 専用の接続先が見つかりません。この画面からサービスを作成・公開することはできません。既存の専用リスナーの起動状態を確認してください。'
+    } elseif ($Targets.Count -gt 1) {
+        '接続先が複数あります。使う URL と待受先が分かる場合だけ1件選んでください。判断できない場合は閉じてください。'
+    } else {
+        'Devin 専用の接続先が1件見つかりました。表示された URL を確認し、「この接続先で次へ」を押してください。'
+    }
+    Add-McpFormRow $layout (New-McpFormLabel $hint)
+    Add-McpFormRow $layout $list
+    $row = New-McpButtonRow
+    $choose = Add-McpFormButton $row 'この接続先で次へ'
+    $choose.Enabled = $false
+    $list.Add_SelectedIndexChanged({ $choose.Enabled = $list.SelectedIndex -ge 0 }.GetNewClosure())
+    $choose.DialogResult = 'OK'
+    if ($Targets.Count -eq 1) { $list.SelectedIndex = 0 }
+    $cancel = Add-McpFormButton $row '閉じる'
+    $cancel.DialogResult = 'Cancel'
+    $layout.Form.CancelButton = $cancel
+    Add-McpFormRow $layout $row
+    Resize-McpScrollableForm $layout.Scroll
+    return [pscustomobject]@{ Layout=$layout; List=$list; Choose=$choose; Close=$cancel }
+}
+
 function Show-DevinMcpTargetPicker {
     if ($script:McpDialog -or (Test-ServerActionBusy)) { return }
-    $layout = New-McpScrollableForm -Title 'pcagent — Devin MCP の管理対象' -Height 310
-    $picker = $layout.Form
+    $failed = $false
+    $targets = @()
+    try { $targets = @(Get-PcagentDevinTargets) } catch { $failed = $true }
+    $picker = New-DevinTargetPickerControls -Targets $targets -DiscoveryFailed $failed
     $selected = $null
     try {
-        Add-McpFormRow $layout (New-McpFormLabel '設定済みで稼働中の Devin 専用接続先を選択してください。サービスの作成や公開設定の変更は行いません。')
-        $list = New-Object System.Windows.Forms.ListBox
-        $list.Height = 108
-        $list.HorizontalScrollbar = $true
-        $list.AccessibleName = '検証済みの Devin 専用接続先'
-        $list.DisplayMember = 'Caption'
-        try {
-            foreach ($target in @(Get-PcagentDevinTargets)) {
-                $target | Add-Member -NotePropertyName Caption -NotePropertyValue "$($target.Origin)  [$($target.Listen)]"
-                [void]$list.Items.Add($target)
-            }
-        } catch { }
-        Add-McpFormRow $layout $list
-        if ($list.Items.Count -eq 0) { Add-McpFormRow $layout (New-McpFormLabel '稼働中の Devin 専用リスナーを確認できません。対象を構成した管理者に状態をご確認ください。') }
-        $row = New-McpButtonRow
-        $choose = Add-McpFormButton $row 'この接続先を管理'
-        $choose.Enabled = $false
-        $list.Add_SelectedIndexChanged({ $choose.Enabled = $list.SelectedIndex -ge 0 }.GetNewClosure())
-        $choose.DialogResult = 'OK'
-        $cancel = Add-McpFormButton $row 'キャンセル'
-        $cancel.DialogResult = 'Cancel'
-        $picker.CancelButton = $cancel
-        Add-McpFormRow $layout $row
-        Resize-McpScrollableForm $layout.Scroll
-        if ($picker.ShowDialog($form) -eq 'OK' -and $list.SelectedIndex -ge 0) { $selected = $list.SelectedItem }
-    } finally { $picker.Dispose() }
+        if ($picker.Layout.Form.ShowDialog($form) -eq 'OK' -and $picker.List.SelectedIndex -ge 0) { $selected = $picker.List.SelectedItem.Target }
+    } finally { $picker.Layout.Form.Dispose() }
     if ($selected) { Show-McpDialog -DevinTarget $selected }
 }
 
@@ -1263,7 +1354,6 @@ finally {
     $timer.Stop()
     $timer.Dispose()
     $statusTip.Dispose()
-    $mcpMenu.Dispose()
     if ($null -ne $script:Worker) {
         try { $script:Worker.Pipeline.Stop() } catch { }
         $script:Worker.Pipeline.Dispose()

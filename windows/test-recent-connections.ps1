@@ -89,27 +89,42 @@ function Read-KeyInfo { return @{ CREDENTIAL_ID='synthetic'; EXPIRES='2027-12-06
 $form = $null
 try {
     . ([scriptblock]::Create($prefix))
-    Assert-True ($mcpGemini.Text -ceq 'Google/Gemini MCP 管理' -and $mcpDevin.Text -ceq 'Devin MCP 管理' -and $lblMcp.Text -like 'Gemini MCP:*') 'main screen clearly labels the managed Gemini instance'
-    Assert-True ($gui -match 'Google/Gemini（HTTPS 443）.+Devin は別の接続先' -and $gui -match 'Gemini 新規連携を受付') 'modal identifies the HTTPS 443 scope before enrollment'
-    # Use the main button to show the real provider menu; mock only handlers.
+    Assert-True ($lblMcp.Text -like 'Gemini MCP:*') 'main status remains Google/Gemini only'
+    # Exercise both real main buttons at small window and larger fonts.
     & {
         function Show-McpDialog { $script:menuProvider = 'Gemini' }
         function Show-DevinMcpTargetPicker { $script:menuProvider = 'Devin' }
-        $script:menuProvider = ''
+        $size = $form.ClientSize
+        $font = $form.Font
         $form.Show()
         $buttonClick = [System.Windows.Forms.Button].GetMethod('OnClick', [Reflection.BindingFlags]'NonPublic,Instance')
         try {
-            [void]$buttonClick.Invoke($btnMcp,@([EventArgs]::Empty))
-            Assert-True ($mcpMenu.Visible) 'main MCP button opens the actual provider menu'
-            $mcpGemini.PerformClick()
-            Assert-True ($script:menuProvider -ceq 'Gemini') 'Google/Gemini menu item stays on existing dialog'
-            $mcpDevin.PerformClick()
-            Assert-True ($script:menuProvider -ceq 'Devin') 'Devin menu item opens the distinct target picker'
-        } finally { $mcpMenu.Close(); $form.Hide() }
+            foreach ($percent in @(100,125,150)) {
+                $scaled = New-Object System.Drawing.Font($font.FontFamily,([float]($font.Size * $percent / 100)))
+                try {
+                    $form.Font = $scaled
+                    $form.ClientSize = New-Object System.Drawing.Size(350,235)
+                    $form.AutoScrollPosition = New-Object System.Drawing.Point(0,0)
+                    [System.Windows.Forms.Application]::DoEvents()
+                    $viewport = $form.RectangleToScreen($form.ClientRectangle)
+                    foreach ($button in @($btnDevinMcp,$btnGeminiMcp)) {
+                        $box = $button.RectangleToScreen($button.ClientRectangle)
+                        Assert-True ($viewport.Contains($box) -and $button.Width -ge $button.PreferredSize.Width -and $button.TabStop -and $button.CanSelect) "main MCP entry is fully in view at $percent%"
+                    }
+                    $btnDevinMcp.Select()
+                    Assert-True ($form.ActiveControl -eq $btnDevinMcp -or $btnDevinMcp.Focused) "main Devin entry is focusable at $percent%"
+                    Assert-True ($form.SelectNextControl($btnDevinMcp,$true,$true,$true,$true)) "main MCP entries support tab at $percent%"
+                    [void]$buttonClick.Invoke($btnDevinMcp,@([EventArgs]::Empty))
+                    Assert-True ($script:menuProvider -ceq 'Devin') 'direct Devin button opens the distinct target picker'
+                    [void]$buttonClick.Invoke($btnGeminiMcp,@([EventArgs]::Empty))
+                    Assert-True ($script:menuProvider -ceq 'Gemini') 'direct Gemini button stays on existing dialog'
+                } finally { $form.Font = $font; $scaled.Dispose() }
+            }
+        } finally { $form.ClientSize = $size; $form.Hide() }
     }
 
     Assert-True ($form.AutoScroll -and $form.FormBorderStyle -eq 'Sizable') 'resize and scrolling preserved'
-    Assert-True ($form.ClientSize.Height -eq ($lblStatus.Bottom + 10) -and $form.ClientSize.Height -lt 716) 'compact initial height and bottom margin'
+    Assert-True ($form.ClientSize.Height -le ($lblStatus.Bottom + 10) -and $form.ClientSize.Height -lt 716) 'compact initial viewport and scrollable footer'
     Assert-True ($lblStatus.Height -eq (2 * $lblStatus.Font.Height + 2) -and $lblStatus.AutoEllipsis) 'bounded two-line status'
     Assert-True ($lblStatus.Top -ge $lblInstallDir.Bottom) 'status below last settings row'
     $snapshot = [pscustomobject]@{ ServerId=''; Url=''; Funnel='on'; Connections=@(); Mcp=$null
@@ -287,6 +302,30 @@ try {
         $script:DevConsent = $Message
         return $script:DevPermit
     }
+    foreach ($count in @(0,1,2)) {
+        $fixtureTargets = if ($count -eq 0) { @() } elseif ($count -eq 1) { @($target) } else {
+            @($target,[pscustomobject]@{ Origin='https://other.example.invalid:8443'; Listen='127.0.0.1:19889' })
+        }
+        $picker = New-DevinTargetPickerControls -Targets @($fixtureTargets)
+        try {
+            $picker.Layout.Form.ClientSize = New-Object System.Drawing.Size(350,235)
+            $picker.Layout.Form.Show()
+            [System.Windows.Forms.Application]::DoEvents()
+            if ($count -eq 0) {
+                Assert-True ($picker.List.Items.Count -eq 0 -and -not $picker.Choose.Enabled) 'no verified target cannot proceed'
+            } elseif ($count -eq 1) {
+                Assert-True ($picker.List.SelectedItem.Target -eq $target -and $picker.Choose.Enabled) 'single target is visibly selected but requires Next'
+            } else {
+                Assert-True ($picker.List.SelectedIndex -eq -1 -and -not $picker.Choose.Enabled) 'ambiguous targets require explicit choice'
+                $picker.List.SelectedIndex = 1
+                Assert-True ($picker.Choose.Enabled -and $picker.List.SelectedItem.Target.Origin -ceq 'https://other.example.invalid:8443') 'explicit second target is preserved'
+            }
+            $picker.Layout.Scroll.ScrollControlIntoView($picker.Close)
+            $vp = $picker.Layout.Scroll.RectangleToScreen($picker.Layout.Scroll.ClientRectangle)
+            Assert-True ($vp.Contains($picker.Close.RectangleToScreen($picker.Close.ClientRectangle)) -and $picker.Close.CanSelect) 'picker can always be dismissed at small size'
+        } finally { $picker.Layout.Form.Dispose() }
+    }
+
     $handler = [System.Windows.Forms.Button].GetMethod('OnClick', [Reflection.BindingFlags]'NonPublic,Instance')
     $de = New-McpDialogControls -Origin $target.Origin -DataDir $target.DataDir -DevinTarget $target
     try {
@@ -294,22 +333,23 @@ try {
         $de.Form.Show()
         [System.Windows.Forms.Application]::DoEvents()
         Refresh-McpDialog
-        Assert-True ($de.Provision.Enabled -and -not $de.Open.Enabled -and -not $de.CopyClient.Enabled -and -not $de.Approve.Enabled) 'verified Devin initial setup is gated'
+        Assert-True ($de.Provision.Enabled -and -not $de.Open.Enabled -and -not $de.CopyClient.Enabled -and -not $de.Approve.Enabled -and $de.NextAction.Text -match '次は 1') 'verified Devin initial setup is gated and shows the next step'
         [void]$handler.Invoke($de.Provision,@([EventArgs]::Empty))
         Assert-True ($script:DevCalls.Count -eq 0) 'client creation still needs explicit confirmation'
         $script:DevPermit = $true
         [void]$handler.Invoke($de.Provision,@([EventArgs]::Empty))
         Assert-True ($script:DevCalls[-1] -ceq 'provision-devin-files:' -and $de.Open.Enabled -and $de.CopyClient.Enabled) 'client created in selected Devin instance'
-        Assert-True ($de.ScopeNote.Text -match 'Personal.+HTTP.+OAuth' -and $de.ScopeNote.Text -match 'Client Secret は空欄') 'standalone workflow explains exact form fields'
+        Assert-True ($de.ScopeNote.Text -match 'Transport: HTTP / Authentication: OAuth / Access: Personal' -and $de.ScopeNote.Text -match 'Client Secret は空欄' -and $de.ScopeNote.Text -match '個人用項目がある場合は編集' -and $de.ScopeNote.Text -match '接続試験がプラグイン') 'standalone workflow separates existing Personal edit from old test plugin and new setup'
+        Assert-True ($de.NextAction.Text -match '次は 2') 'ready identity leads to saving Devin configuration'
         [void]$handler.Invoke($de.CopyUrl,@([EventArgs]::Empty))
         Assert-True ($script:DevCopiedField -ceq "$($target.Origin)/mcp") 'standalone URL button copies only the exact endpoint'
         [void]$handler.Invoke($de.CopyClient,@([EventArgs]::Empty))
         Assert-True ($script:DevCopiedField -ceq $script:DevClient -and $de.ClientId.Text -ceq $script:DevClient) 'standalone Client ID is selectable and copied without a manifest or secret'
         [void]$handler.Invoke($de.Open,@([EventArgs]::Empty))
-        Assert-True ($script:DevCalls[-1] -ceq 'open:' -and $de.Runtime.Text -match '受付中') 'actual Devin button opens only its dedicated fixture'
+        Assert-True ($script:DevCalls[-1] -ceq 'open:' -and $de.Runtime.Text -match '受付中' -and $de.NextAction.Text -match '次は 3.*Connect') 'actual Devin button opens only its dedicated fixture and prompts Connect'
         $script:DevAtCapacity = $true
         [void]$handler.Invoke($de.Open,@([EventArgs]::Empty))
-        Assert-True ($de.Runtime.Text -match '上限' -and $de.Status.Text -match '要求しました' -and $de.Status.Text -notmatch '5分間受け付けます') 'completed open command does not falsely show accepting when at capacity'
+        Assert-True ($de.Runtime.Text -match '上限' -and $de.Status.Text -match '要求しました' -and $de.Status.Text -notmatch '5分間受け付けます' -and $de.NextAction.Text -match '受付枠が上限') 'completed open command does not falsely show accepting when at capacity'
         $script:DevAtCapacity = $false
         $reqId = 'req_' + ('q' * 43)
         $script:DevRows = @([pscustomobject]@{ request_id=$reqId; client_id=$script:DevClient;
@@ -317,6 +357,7 @@ try {
         Refresh-McpDialog
         $de.List.Items[0].Selected = $true
         Update-McpDialogButtons
+        Assert-True ($de.NextAction.Text -match '次は 4.*Request ID') 'pending request tells the owner to compare the browser ID'
         $script:DevPermit = $false
         $count = $script:DevCalls.Count
         [void]$handler.Invoke($de.Approve,@([EventArgs]::Empty))
@@ -325,9 +366,14 @@ try {
         [void]$handler.Invoke($de.Approve,@([EventArgs]::Empty))
         [void]$handler.Invoke($de.Deny,@([EventArgs]::Empty))
         Assert-True ($script:DevCalls[-2] -ceq "approve:$reqId" -and $script:DevCalls[-1] -ceq "deny:$reqId") 'approve and deny dispatch only the selected synthetic ID'
+        $script:DevRows[0] | Add-Member -NotePropertyName decision -NotePropertyValue 'approve'
+        Refresh-McpDialog
+        Assert-True ($de.NextAction.Text -match 'このPCでは承認済み' -and $de.NextAction.Text -match 'Devinで接続が完了したか確認') 'local approval does not claim remote connection'
         $grantId = 'grant_' + ('g' * 43)
         $script:DevRows = @([pscustomobject]@{ grant_id=$grantId; revoked='false' })
         Refresh-McpDialog
+        Assert-True ($de.Runtime.Text -match '受付中' -and $de.NextAction.Text -match 'このPCに承認済み' -and
+            $de.NextAction.Text -match 'Devin側の接続状態を確認' -and $de.NextAction.Text -notmatch '^次は 3') 'issued grant remains locally authorized even with enrollment still open'
         $de.List.Items[0].Selected = $true
         Update-McpDialogButtons
         [void]$handler.Invoke($de.Revoke,@([EventArgs]::Empty))
@@ -337,7 +383,7 @@ try {
         $script:DevInspectorFails = $true
         $count = $script:DevCalls.Count
         [void]$handler.Invoke($de.Open,@([EventArgs]::Empty))
-        Assert-True ($script:DevCalls.Count -eq $count -and -not $de.Open.Enabled -and $de.Status.Text -match '^確認失敗:') 'stale target cannot mutate and controls fail closed'
+        Assert-True ($script:DevCalls.Count -eq $count -and -not $de.Open.Enabled -and $de.Status.Text -match '^確認失敗:' -and $de.NextAction.Text -match '選び直してください') 'stale target cannot mutate and directs user to reselect'
     } finally {
         $script:McpDialog = $null
         $de.Form.Dispose()

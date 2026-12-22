@@ -39,13 +39,13 @@ pcctl exec --cwd C:\\Users\\you -- dir
 
 ## MCP（v0.2.0・任意）
 
-Google/Gemini 用は、Windows GUI の「MCP 管理…」→「Google/Gemini MCP 管理」で、サーバー停止中に有効化を保存し、通常どおり起動します。
+Google/Gemini 用は、Windows GUI の「Gemini MCP 管理」で、サーバー停止中に有効化を保存し、通常どおり起動します。
 既存 Funnel 443 と同じ公開 URL の `/mcp` を使用します。新規認可の受付は5分間で、
 元の端末ブラウザの Request ID と権限を確認して承認します。
 Grant ごとの失効は同じ管理画面から行えます。無効化は次回起動から適用し、保存済み Grant は別途失効できます。
 
 [Devin Cloud を使った接続確認](docs/MCP-DEVIN-PROBE.md)は既定無効の試験機能です。PC 操作の権限は付与しません。
-Devin は、[別系統のファイル操作専用リスナー](docs/MCP-DEVIN-FILES.md)を選ぶ「MCP 管理…」→「Devin MCP 管理」から登録・承認・失効を行います。
+Devin は、[別系統のファイル操作専用リスナー](docs/MCP-DEVIN-FILES.md)を選ぶ「Devin をつなぐ」から登録・承認・失効を行います。
 GUI は、すでに構成されている専用リスナーの確認と連携操作のみ行い、起動設定や HTTPS 公開を変更しません。
 
 OAuth と既存 pcctl の資格情報は別管理です。MCP は信頼した相手へのリモート管理権限であり、サンドボックスではありません。

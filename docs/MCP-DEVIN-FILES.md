@@ -24,9 +24,12 @@
 試験では専用OAuthフロー、任意の正常な一時ファイルの一覧・作成・読み書き、既存保護領域の維持、別名経由の保護、禁止ツール、直接REST、公開DCR、他方のOAuth資格、再起動・更新後の権限を確認します。既存の公開DCR方式は実Devinで `invalid_scope` を返しましたが、固定クライアントIDと明示スコープを使う方式でOAuthと `check_connection` の列挙を実機確認しました。その試験用資格やサーバーを本番に転用しません。このファイル操作用のコードで本番接続を行ったことを意味しません。
 
 ### Windows GUI で連携する
-専用リスナーが既に構成・起動されている場合は「MCP 管理…」→「Devin MCP 管理」で、表示された接続先を明示的に選びます。GUI はサービスを作成せず、公開設定も変更しません。第 3 段階のクライアント ID 作成・フィールドごとのコピー、受付の開始/停止、リクエストの承認/拒否、Grant の失効は、この画面から実行できます。
+専用リスナーが既に構成・起動されている場合は「Devin をつなぐ」で、表示された接続先を明示的に選びます。GUI はサービスを作成せず、公開設定も変更しません。第 3 段階のクライアント ID 作成・フィールドごとのコピー、受付の開始/停止、リクエストの承認/拒否、Grant の失効は、この画面から実行できます。
 
-Devin の **Customize → MCPs → Personal → New MCP** で HTTP・OAuth を選びます。Server URL と OAuth credentials の Client ID をそれぞれ GUI からコピーしてください。Client Secret は空欄、Access は Personal です。保存した後に GUI の受付を開始し、Devin 側の Connect を押します（[Devin のスタンドアロン HTTP 設定](https://docs.devin.ai/work-with-devin/mcp#sse-and-http-transports)）。この画面はプラグイン JSON の貼り付け先ではありません。元のブラウザで表示された Request ID と GUI の接続先・Callback・権限を照合してください。一致しない要求は承認しないでください。画面は、ローカルの専用プロセスと認証ストアが確認できたことを示します。公開経路や Devin 側の認証が成功したという表示ではありません。
+1. **このPC**: Server URL と公開 Client ID をコピーします。ID が空欄の場合だけ作成します。
+2. **Devin の Customize → MCPs → Personal**: 同じ pcagent 用の個人向け項目があれば編集し、古い URL と Client ID を更新します。なければ「+ → New MCP」。以前の接続試験がプラグインとして登録されている場合、その項目は個人向けフォームとは別です。個人向け項目が既にあれば増やしません。HTTP・OAuth・Personal を選び、Server URL と OAuth credentials の Client ID を入力します。Client Secret は空欄です。[Devin の HTTP/OAuth 設定](https://docs.devin.ai/work-with-devin/mcp#sse-and-http-transports)
+3. **このPC**: Devin 側の設定を保存してから「受付を開始（5分）」を押します。「受付中」を確認して Devin 側の Connect を押します。
+4. **このPC → Devin**: 元のブラウザと Request ID が一致する一覧の行を選び、接続先・Callback・権限を照合して承認します。最後は Devin に戻り、接続を確認します。このPCでの承認表示は、Devin 側で接続が完了したことを示しません。
 
 対象は、プロセス起動時に明示したループバックの listen・専用 data-dir・正規の HTTPS origin に束縛されます。再起動や対象変更後は選び直してください。画面に出ない場合も GUI が別の接続先へ切り替えることはありません。この機能には同じ配布版の GUI と実行ファイルが必要です。
 
