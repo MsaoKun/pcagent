@@ -685,7 +685,10 @@ function Confirm-PcagentDevinTarget {
 
 function Get-PcagentDevinTargets {
     param([switch]$SingleCandidate)
-    $processes = @(Get-CimInstance Win32_Process -Filter "Name = 'pcagent-devin-files.exe'" -Property Name,ProcessId,ExecutablePath,CommandLine,CreationDate -ErrorAction Stop)
+    $options = @{}
+    # History shares the normal start/stop/status worker; bound its WMI wait.
+    if ($SingleCandidate) { $options['OperationTimeoutSec'] = 2 }
+    $processes = @(Get-CimInstance Win32_Process -Filter "Name = 'pcagent-devin-files.exe'" -Property Name,ProcessId,ExecutablePath,CommandLine,CreationDate @options -ErrorAction Stop)
     # The compact history must never guess, or probe a series of ambiguous
     # candidates on every refresh. The management picker keeps its full list.
     if ($SingleCandidate -and $processes.Count -ne 1) { return }
@@ -1048,7 +1051,8 @@ function Get-PcagentConnections {
 function Get-PcagentDevinHistory {
     param([hashtable]$Config = (Get-PcagentConfig), [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
     try {
-        $targets = @(Get-PcagentDevinTargets -SingleCandidate)
+        try { $targets = @(Get-PcagentDevinTargets -SingleCandidate) }
+        catch { return '専用接続先を確認できません' }
         if ($targets.Count -ne 1 -or -not $targets[0].DataDir -or -not $Config['DATA_DIR'] -or
             (Test-PcagentSameFolder $targets[0].DataDir $Config['DATA_DIR'])) {
             return '専用接続先を確認できません'
@@ -1131,7 +1135,10 @@ function Get-PcagentDevinHistory {
                 $stats[$key] = [pscustomobject]@{ Last = $when; Order = $i; Label = $detail }
             }
         }
-        if ($stats.Count -eq 0) { return '直近5分の記録はありません' }
+        if ($stats.Count -eq 0) {
+            if ($offset -gt 0 -or $read -lt $want) { return '読み取った範囲に記録はありません（ログの一部）' }
+            return '直近5分の記録はありません'
+        }
         $recent = $stats.Values | Sort-Object -Property @{Expression={$_.Last};Descending=$true}, @{Expression={$_.Order};Descending=$true} | Select-Object -First 5
         foreach ($item in $recent) { '{0}  {1}' -f $item.Last.ToLocalTime().ToString('HH:mm:ss'), $item.Label }
     } catch {

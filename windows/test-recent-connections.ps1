@@ -6,6 +6,15 @@ function Assert-True($Condition, [string]$Name) {
 }
 $root = Join-Path ([IO.Path]::GetTempPath()) ('pcagent-recent-' + [guid]::NewGuid().ToString('N'))
 function Get-PcagentConfig { return @{ DATA_DIR = $root } }
+& {
+    function Get-CimInstance {
+        param($ClassName,$Filter,$Property,[int]$OperationTimeoutSec,$ErrorAction)
+        Assert-True ($ClassName -ceq 'Win32_Process' -and $Filter -like '*pcagent-devin-files.exe*' -and $OperationTimeoutSec -eq 2) 'history-only Windows lookup uses bounded targeted CIM'
+        return @([pscustomobject]@{ProcessId=1},[pscustomobject]@{ProcessId=2})
+    }
+    function Get-PcagentConfig { throw 'ambiguous history must not resolve configuration or probe candidates' }
+    Assert-True (@(Get-PcagentDevinTargets -SingleCandidate).Count -eq 0) 'multiple raw candidates fail before contacting a listener'
+}
 $script:historyTargets = @()
 function Get-PcagentDevinTargets {
     param([switch]$SingleCandidate)
@@ -122,6 +131,12 @@ try {
     Assert-True (($actual -join '') -notmatch 'cli_|grant_|req_|192\.0\.2|invalid|bad_path') 'history never renders identity, address or arbitrary audit fields'
     Assert-True ((Get-FileHash -LiteralPath $separate -Algorithm SHA256).Hash -eq $devinHash) 'dedicated audit unchanged'
     Assert-True (((Get-PcagentDevinHistory -Now ($now.AddMinutes(6))) -join '') -match 'ありません') 'dedicated rows expire'
+    # A genuine recent event exists ahead of the bounded suffix. Do not
+    # claim the complete five-minute period was empty when it was not read.
+    $unobserved = (New-DevinAuditRow '2026-12-06T11:59:55Z' 'pc_write') + $lf + ('X' * 262144) + $lf
+    [IO.File]::WriteAllText($separate,$unobserved)
+    $partial = (Get-PcagentDevinHistory -Now $now) -join ''
+    Assert-True ($partial -match 'ログの一部' -and $partial -notmatch '直近5分の記録はありません|ファイル書込成功') 'empty bounded suffix is not an empty time window'
     $script:historyTargets = @($validTarget,[pscustomobject]@{DataDir=$conflicting})
     Assert-True ((@(Get-PcagentDevinHistory -Now $now) -join '') -match '確認できません') 'ambiguous targets fail closed'
     $script:historyTargets = @([pscustomobject]@{DataDir=$root})
